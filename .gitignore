@@ -31,12 +31,11 @@ yarn-error.log*
 .pnpm-debug.log*
 
 # env files (can opt-in for committing if needed)
+# 仓库公开：禁止跟踪任何真实 env；唯一例外是 .env.example 模板
 .env
-.env.local
-.env.*.local
-
-# Docker env (example can be committed)
-.env.docker
+.env.*
+!.env.example
+secrets.env
 
 # vercel
 .vercel
