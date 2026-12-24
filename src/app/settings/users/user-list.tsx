@@ -17,12 +17,12 @@ import { useConfirm } from '@/components/ui/confirmation-dialog';
 type User = {
   id: string; email: string; name?: string; isApproved: boolean;
   isActive?: boolean; disabledAt?: string | null; disabledReason?: string | null;
-  createdAt: string; roles: Role[]; permissions: string[];
+  createdAt: string; rolesUnavailable?: boolean; roles: Role[]; permissions: string[];
   userRoles?: { role: { name: string; displayName: string } }[];
 };
 type Role = {
   id: string; name: string; displayName: string; description?: string;
-  isSystem: boolean; isActive: boolean;
+  isPrimary?: boolean; isSystem: boolean; isActive: boolean;
 };
 
 export default function UserListTab() {
@@ -43,7 +43,7 @@ export default function UserListTab() {
   const [primaryRoleId, setPrimaryRoleId] = useState<string>('');
 
   // 编辑表单
-  const [editForm, setEditForm] = useState({ name: '', email: '', role: '', password: '', isApproved: true });
+  const [editForm, setEditForm] = useState({ name: '', email: '', password: '', isApproved: true });
 
   const { toast, toasts, removeToast } = useToast();
   const { confirm, ConfirmDialog } = useConfirm();
@@ -61,9 +61,9 @@ export default function UserListTab() {
             const rd = await rr.json();
             // 兼容多层包裹：{success, data: {data: [...]}} 或 {success, data: [...]} 或直接数组
             let userRoles = rd.data?.data ?? rd.data ?? rd ?? [];
-            if (!Array.isArray(userRoles)) userRoles = [];
+            if (!rr.ok || !Array.isArray(userRoles)) throw Error('角色读取失败');
             return { ...u, roles: userRoles, permissions: [] };
-          } catch { return { ...u, roles: [], permissions: [] }; }
+          } catch { return { ...u, rolesUnavailable: true, roles: [], permissions: [] }; }
         })
       );
       setUsers(usersWithRoles);
@@ -106,7 +106,6 @@ export default function UserListTab() {
     setEditForm({
       name: user.name || '',
       email: user.email,
-      role: user.userRoles?.[0]?.role?.name || 'viewer',
       password: '',
       isApproved: user.isApproved !== undefined ? user.isApproved : true,
     });
@@ -116,7 +115,7 @@ export default function UserListTab() {
   const handleSaveEdit = async () => {
     if (!editUser) return;
     try {
-      const body: any = { name: editForm.name, email: editForm.email, role: editForm.role, isApproved: editForm.isApproved };
+      const body: any = { name: editForm.name, email: editForm.email, isApproved: editForm.isApproved };
       if (editForm.password) body.password = editForm.password;
       const res = await fetch(`/api/users/${editUser.id}`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
@@ -175,7 +174,9 @@ export default function UserListTab() {
   const openAssign = (user: User) => {
     setAssignUser(user);
     setAssignedRoleIds(user.roles.map(r => r.id));
-    setPrimaryRoleId(user.roles[0]?.id || ''); // 默认第一个（后端亦有兜底）
+    const primary = user.roles.find(r => r.isPrimary)
+      ?? user.roles.find(r => r.name === user.userRoles?.[0]?.role.name);
+    setPrimaryRoleId(primary?.id ?? '');
   };
   const toggleRole = (roleId: string) => {
     setAssignedRoleIds(prev => {
@@ -186,7 +187,7 @@ export default function UserListTab() {
     });
   };
   const handleSaveAssign = async () => {
-    if (!assignUser) return;
+    if (!assignUser || !hasPerm('user:assign-role') || assignUser.rolesUnavailable) return;
     try {
       const res = await fetch(`/api/users/${assignUser.id}/roles`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -262,7 +263,9 @@ export default function UserListTab() {
                   </TableCell>
                   <TableCell>
                     <div className="flex flex-wrap gap-1">
-                      {user.roles.length === 0 ? <span className="text-sm text-zinc-400">无角色</span> :
+                      {user.rolesUnavailable ?
+                        <button className="text-sm text-amber-700 underline" onClick={loadUsers}>角色读取失败，重试</button> :
+                        user.roles.length === 0 ? <span className="text-sm text-zinc-400">无角色</span> :
                         user.roles.map(r => <Badge key={r.id} variant="outline" className="text-xs">{r.displayName}</Badge>)
                       }
                     </div>
@@ -278,8 +281,9 @@ export default function UserListTab() {
                           <Edit className="h-3.5 w-3.5" />
                         </Button>
                       )}
-                      {hasPerm('user:edit') && (
-                        <Button variant="ghost" size="sm" onClick={() => openAssign(user)} title="角色">
+                      {hasPerm('user:assign-role') && (
+                        <Button variant="ghost" size="sm" disabled={user.rolesUnavailable || !roles.length}
+                          onClick={() => openAssign(user)} title={user.rolesUnavailable ? '角色读取失败，请刷新' : '角色'}>
                           <Shield className="h-3.5 w-3.5" />
                         </Button>
                       )}
@@ -326,7 +330,8 @@ export default function UserListTab() {
               <div>
                 <span className="text-zinc-500">兼任角色：</span>
                 <div className="flex flex-wrap gap-1 mt-1">
-                  {viewUser.roles.length === 0 ? <span className="text-zinc-400">无</span> :
+                  {viewUser.rolesUnavailable ? <span className="text-amber-700">角色读取失败</span> :
+                    viewUser.roles.length === 0 ? <span className="text-zinc-400">无</span> :
                     viewUser.roles.map(r => <Badge key={r.id} variant="outline" className="text-xs">{r.displayName}</Badge>)
                   }
                 </div>
@@ -349,18 +354,6 @@ export default function UserListTab() {
             <div>
               <label className="text-sm font-medium">邮箱</label>
               <Input value={editForm.email} onChange={e => setEditForm({ ...editForm, email: e.target.value })} />
-            </div>
-            <div>
-              <label className="text-sm font-medium">主角色</label>
-              <select
-                value={editForm.role}
-                onChange={e => setEditForm({ ...editForm, role: e.target.value })}
-                className="w-full border rounded px-3 py-2 text-sm bg-white"
-              >
-                {roles.map(r => (
-                  <option key={r.id} value={r.name}>{r.displayName}</option>
-                ))}
-              </select>
             </div>
             <div>
               <label className="text-sm font-medium">新密码（留空不修改）</label>
@@ -464,7 +457,7 @@ export default function UserListTab() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setAssignUser(null)}>取消</Button>
-            <Button onClick={handleSaveAssign}>保存分配</Button>
+            <Button disabled={!!assignedRoleIds.length && !primaryRoleId} onClick={handleSaveAssign}>保存分配</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

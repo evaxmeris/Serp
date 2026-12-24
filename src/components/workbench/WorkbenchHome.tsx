@@ -17,6 +17,10 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { operatingBrief, reconcileWarning } from './brief';
+import WeeklyOrders, { type WeeklySnapshot } from './WeeklyOrders';
+import DayTasks from '../ads/DayTasks'
+import ItemTracker from './ItemTracker';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -66,6 +70,7 @@ interface WorkbenchTodo {
 }
 
 interface WorkbenchPayload {
+  portal?: { knowledge: boolean; ads: boolean; siteReview: boolean; sites: boolean };
   role: string;
   roleName: string;
   roleDisplay: string;
@@ -74,7 +79,7 @@ interface WorkbenchPayload {
   generatedAt: string;
   todos: WorkbenchTodo[];
   alerts: Record<string, number>;
-  summary: Record<string, unknown>;
+  summary: Record<string, unknown> & { weekly?: WeeklySnapshot };
 }
 
 interface CurrentUser {
@@ -557,6 +562,8 @@ export default function WorkbenchHome() {
       });
   }, [data]);
 
+  const brief = operatingBrief(data);
+  const warning = reconcileWarning(data?.summary);
   const totalAlerts = data?.alerts?.total ?? alerts.reduce((sum, a) => sum + a.count, 0);
   /** 该角色是否带告警口径（空对象代表接口没给这类数据，不谎报“暂无告警”） */
   const hasAlertsData = Boolean(data && Object.keys(data.alerts ?? {}).length > 0);
@@ -716,7 +723,46 @@ export default function WorkbenchHome() {
               </div>
             ) : null}
 
+            {brief && (
+              <section aria-label="经营简报" className="rounded-xl border border-slate-200 bg-white p-5 text-slate-900">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-semibold">经营简报</h2>
+                    <p className="text-xs text-slate-500">{brief.stamp}</p>
+                  </div>
+                  <button type="button" className="rounded-lg border px-3 py-2 text-sm hover:bg-slate-50"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(brief.text);
+                        toast.success('已复制经营简报');
+                      } catch {
+                        toast.error('无法访问剪贴板，请选中简报内容手动复制');
+                      }
+                    }}>复制简报</button>
+                </div>
+                <dl className="mt-4 grid gap-3 sm:grid-cols-3">
+                  {brief.items.map(item => (
+                    <div key={item.key} className={item.attention ? 'rounded-lg bg-amber-50 p-3 text-amber-900' : 'rounded-lg bg-slate-50 p-3'}>
+                      <dt className="text-sm">{item.label}</dt>
+                      <dd className="mt-1 text-xl font-semibold tabular-nums">{item.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+                {brief.decisions.length > 0 && (
+                  <details open className="mt-4 border-t pt-3">
+                    <summary className="cursor-pointer text-sm font-semibold">
+                      待决策与跟进 · {brief.decisions.length} 类
+                    </summary>
+                    <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm text-slate-700">
+                      {brief.decisions.map(action => <li key={action}>{action}</li>)}
+                    </ol>
+                  </details>
+                )}
+              </section>
+            )}
+
             {/* 告警区 */}
+            {warning && <p role="status" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">{warning}</p>}
             {alerts.length > 0 ? (
               <section
                 aria-label="告警"
@@ -762,13 +808,33 @@ export default function WorkbenchHome() {
                   })}
                 </div>
               </section>
-            ) : hasAlertsData ? (
+            ) : hasAlertsData && !warning ? (
               <div className="animate-in fade-in-0 flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-4 py-2.5 text-sm text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-300">
                 <span className="text-base leading-none">✓</span>
                 暂无告警，对账差异与同步任务状态正常
               </div>
             ) : null}
 
+            {!roleParam && data?.portal && (data.portal.ads || data.portal.knowledge) && (
+              <nav aria-label="企业第二大脑" className="flex flex-wrap items-center gap-4 rounded-lg border bg-card p-4 text-sm">
+                <strong>企业第二大脑</strong>
+                {data.portal.knowledge && <Link className="underline" href="/knowledge">知识检索与审核</Link>}
+                {data.portal.ads && <>
+                  <Link className="underline" href="/ads/dashboard">广告报表与复核</Link>
+                  <Link className="underline" href="/ads/optimization">投流优化中心</Link>
+                  {data.portal.siteReview ? <Link className="underline" href="/ads/inventory">库存与利润核对</Link>
+                    : <Link className="underline" href="/ads/inventory#stock-cover">库存覆盖测算</Link>}
+                </>}
+                {data.portal.sites && <Link className="underline" href="/ads/sites#us-binding">美国站账户绑定</Link>}
+              </nav>
+            )}
+            {brief && data?.summary?.weekly && <WeeklyOrders report={data.summary.weekly} />}
+            {data && !previewing && ['admin', 'owner', 'finance', 'ops'].includes(data.role) && (
+              <ItemTracker key={data.role} refresh={data.generatedAt} />
+            )}
+
+            {process.env.NEXT_PUBLIC_ADS_DAY_TASKS_DEV==='1'&&data?.portal?.ads&&!previewing&&['admin','ops'].includes(data.role)&&
+              <DayTasks key={data.role+data.generatedAt}/>}
             {/* 待办卡片组 */}
             <section aria-label="待办" className="space-y-3">
               <div className="flex items-baseline justify-between">

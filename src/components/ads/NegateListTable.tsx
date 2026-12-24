@@ -60,13 +60,13 @@ export function NegateListTable({ recommendationId }: NegateListTableProps) {
 
   function toggle(row: AdKeywordRow) {
     updateKeyword.mutate(
-      { id: row.id, data: { isSelected: !row.isSelected } },
+      { id: row.id, data: { isSelected: !row.isSelected, expectedUpdatedAt: row.updatedAt, accountVersion: row.accountVersion } },
       { onError: (e) => toast.error(e.message || '勾选保存失败') }
     );
   }
 
   function openDrill(row: AdKeywordRow) {
-    const reportId = result.data?.reports?.search?.id ?? row.reportId;
+    const reportId = row.reportId ?? result.data?.reports?.search?.id ?? null;
     setDrill({ row, reportId });
   }
 
@@ -122,6 +122,7 @@ export function NegateListTable({ recommendationId }: NegateListTableProps) {
                             onCheckedChange={() => toggle(row)}
                             aria-label="勾选执行"
                           />
+                        {row.needsReselection && row.isSelected && <span className="ml-1 text-xs font-medium text-amber-700">需重选</span>}
                         </TableCell>
                         <TableCell className="max-w-[240px] font-medium">
                           <span className="truncate" title={row.keywordText}>

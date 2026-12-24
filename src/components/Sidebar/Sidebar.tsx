@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import GlobalSearch from '@/components/ui/global-search';
 import {
+  BookOpen,
   LayoutDashboard,
   ShoppingCart,
   Package,
@@ -18,7 +19,6 @@ import {
   ChevronLeft,
   ChevronDown,
   ChevronRight,
-  Menu,
   Search,
   CircleDollarSign,
   Inbox,
@@ -80,6 +80,14 @@ const menuConfig: MenuGroup[] = [
         label: '数据仪表盘',
         icon: LayoutDashboard,
         href: '/dashboard',
+        roles: ['admin', 'sales', 'purchasing', 'warehouse', 'viewer'],
+        permission: 'dashboard:view',
+      },
+      {
+        key: 'knowledge',
+        label: '企业知识中心',
+        icon: BookOpen,
+        href: '/knowledge',
         roles: ['admin', 'sales', 'purchasing', 'warehouse', 'viewer'],
         permission: 'dashboard:view',
       },
@@ -530,7 +538,7 @@ export default function Sidebar({
 
   useEffect(() => {
     const handleToggleMobileMenu = () => {
-      setIsMobileOpen(true);
+      setIsMobileOpen(open => !open);
     };
     window.addEventListener('toggle-mobile-menu', handleToggleMobileMenu);
     return () => window.removeEventListener('toggle-mobile-menu', handleToggleMobileMenu);
@@ -656,7 +664,7 @@ export default function Sidebar({
     <>
       {isMobileOpen && (
         <div
-          className="fixed inset-0 bg-black/50 z-40 lg:hidden"
+          className="fixed inset-0 bg-black/50 z-40 md:hidden"
           onClick={handleOverlayClick}
           aria-hidden="true"
         />
@@ -665,8 +673,8 @@ export default function Sidebar({
       <aside
         className={cn(
           'fixed left-0 top-0 z-40 flex flex-col bg-white dark:bg-zinc-900 border-r border-zinc-200 dark:border-zinc-800 transition-all duration-300 ease-in-out h-screen pt-16',
-          effectiveCollapsed ? 'w-16' : 'w-max max-w-[220px] lg:w-64',
-          isMobileOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0',
+          effectiveCollapsed ? 'w-16' : 'w-64 max-w-[85vw]',
+          isMobileOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0',
           className
         )}
         role="navigation"
@@ -741,7 +749,7 @@ export default function Sidebar({
           })}
         </nav>
 
-        <div className="border-t border-zinc-200 dark:border-zinc-800 p-3">
+        <div className="hidden md:block border-t border-zinc-200 dark:border-zinc-800 p-3">
           <Button
             variant="ghost"
             size="sm"
@@ -755,17 +763,6 @@ export default function Sidebar({
         </div>
       </aside>
 
-      {!isMobileOpen && (
-        <button
-          className="fixed top-4 left-4 z-30 lg:hidden bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg p-2 shadow-md"
-          onClick={() => setIsMobileOpen(true)}
-          aria-label="打开导航菜单"
-          aria-controls="sidebar-navigation"
-          aria-expanded={isMobileOpen}
-        >
-          <Menu className="h-5 w-5" />
-        </button>
-      )}
     </>
   );
 }

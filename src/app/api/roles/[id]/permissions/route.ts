@@ -1,6 +1,7 @@
 import { getUserFromRequest } from '@/lib/auth-unified';
 import { getSession, requirePermission } from '@/middleware/auth';
-import { errorResponse } from '@/lib/api-response';
+import {replaceRolePermissions} from "@/lib/replace-role-permissions";
+import { errorResponse, successResponse, notFoundResponse } from '@/lib/api-response';
 import type { NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { validateOrReturn } from '@/lib/api-validation';
@@ -34,54 +35,15 @@ export async function POST(
     if (!v.success) return v.response;
     const { permissionIds } = v.data;
 
-    // 检查角色是否存在
-    const role = await prisma.role.findUnique({
-      where: { id },
-    });
-
-    if (!role) {
-      return notFoundResponse('Role');
-    }
-
-    // 删除现有的权限关联
-    await prisma.rolePermission.deleteMany({
-      where: { roleId: id },
-    });
-
-    // 创建新的权限关联
-    if (permissionIds.length > 0) {
-      // 验证所有权限ID是否存在
-      const existingPermissions = await prisma.permission.findMany({
-        where: { id: { in: permissionIds } },
-        select: { id: true },
-      });
-
-      const validIds = existingPermissions.map(p => p.id);
-
-      await prisma.rolePermission.createMany({
-        data: validIds.map((permissionId) => ({
-          roleId: id,
-          permissionId,
-        })),
-      });
-    }
-
-    // 返回更新后的权限列表
-    const updatedPermissions = await prisma.rolePermission.findMany({
-      where: { roleId: id },
-      include: { permission: true },
-    });
-
-    return NextResponse.json({
-      data: updatedPermissions.map(rp => rp.permission),
-      message: 'Permissions updated successfully',
-    });
-  } catch (error) {
-    console.error('Error assigning role permissions:', error);
-    return NextResponse.json(
-      { error: 'Failed to assign permissions' },
-      { status: 500 }
-    );
+    const expected=body.expectedPermissionIds
+    if(expected!==undefined&&(!Array.isArray(expected)||expected.some((id:unknown)=>typeof id!=='string')))
+      return errorResponse('权限快照无效','INVALID',400)
+    const result=await replaceRolePermissions(prisma,id,permissionIds,expected)
+    if(result.status==='missing')return notFoundResponse('Role')
+    if(result.status!=='ok')return errorResponse('权限已改变或不可用，请重新打开配置','CONFLICT',409)
+    return successResponse(result.items)
+  } catch {
+    return errorResponse('保存失败，请重新加载权限后重试','INTERNAL_ERROR',500)
   }
 }
 
@@ -116,7 +78,7 @@ export async function GET(
 
     const permissions = rolePermissions.map(rp => rp.permission);
 
-    return successResponse({ data: permissions });
+    return successResponse(permissions);
   } catch (error) {
     console.error('Error fetching role permissions:', error);
     return errorResponse('Failed to fetch permissions', 'INTERNAL_ERROR', 500);

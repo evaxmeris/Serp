@@ -1,3 +1,4 @@
+import {currentAdsEditor} from '@/lib/ads/bid-market';
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { Prisma } from '@prisma/client';
@@ -13,7 +14,7 @@ import { z } from 'zod';
 import { randomUUID } from 'crypto';
 import path from 'path';
 import { mkdir, writeFile, unlink } from 'fs/promises';
-import { runParse } from '@/lib/ads/engine-client';
+import { runParse, computeConsistency, type ParsedReport } from '@/lib/ads/engine-client';
 import { writeAdsAuditLog } from '@/lib/ads/audit';
 
 // ──────────────────────────────────────────────────────────────
@@ -31,8 +32,8 @@ const ALLOWED_EXTS = ['xlsx', 'csv'];
 const UploadMetaSchema = z
   .object({
     accountId: z.string().min(1, 'accountId 不能为空'),
-    startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '日期格式 YYYY-MM-DD'),
-    endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '日期格式 YYYY-MM-DD'),
+    startDate: z.string().date('开始日期必须是有效的 YYYY-MM-DD 日期'),
+    endDate: z.string().date('结束日期必须是有效的 YYYY-MM-DD 日期'),
     uploadBatchId: z.string().uuid('uploadBatchId 须为 UUID').optional(),
   })
   .refine((v) => v.startDate <= v.endDate, { message: 'startDate 不能晚于 endDate' });
@@ -100,7 +101,7 @@ export async function POST(request: NextRequest) {
     const session = await getUserFromRequest(request);
     if (!session) return errorResponse('未认证，请先登录', 'UNAUTHORIZED', 401);
     const ok = await hasPermission(session.id, 'ads:edit');
-    if (!ok) return forbiddenResponse();
+    if (!ok || !await currentAdsEditor(prisma, session.id)) return forbiddenResponse();
 
     // 1. 表单解析 + 元数据校验
     let formData: FormData;
@@ -133,7 +134,7 @@ export async function POST(request: NextRequest) {
     }
 
     // 2. 账户校验（deletedAt=null，B12）；isActive=false → 422 ACCOUNT_INACTIVE
-    const account = await prisma.adAccount.findUnique({ where: { id: meta.accountId } });
+    const account = await prisma.adAccount.findUnique({ where: { id: meta.accountId, platformCode:'amazon', marketplace:{isActive:true} } });
     if (!account || account.deletedAt) return notFoundResponse('广告账户');
     if (!account.isActive) return errorResponse('账户已停用，无法上传报告', 'ACCOUNT_INACTIVE', 422);
 
@@ -201,10 +202,22 @@ export async function POST(request: NextRequest) {
       return errorResponse('报告解析失败：缺少必要列或数据为空', 'PARSE_FAILED', 422, errors);
     }
 
+    // A successful parser response must account for every uploaded file.
+    const complete = archived.every(({kind}) => {
+      const report = parseResult.reports?.[kind];
+      return report && Array.isArray(report.rawRows) && report.rawRows.length > 0 &&
+        report.rowCount === report.rawRows.length &&
+        report.rawRows.every(row => row !== null && typeof row === 'object' && !Array.isArray(row));
+    });
+    if (!complete) {
+      await Promise.allSettled(archived.map(a => unlink(a.filePath)));
+      return errorResponse('报告解析结果缺失或行数不符，请核对文件后重新上传', 'PARSE_FAILED', 422);
+    }
+
     // 7. 单事务落库（§11.1：两份报告同事务写入，保持 batchId 配对原子性）
     const consistency = parseResult.consistency ?? null;
     // spendDiffPct > 15 → warning（上传成功；analyze 时阻断 E4，REQ-001-6）
-    const consistencyCheck = consistency
+    let consistencyCheck = consistency
       ? {
           spendDiffPct: consistency.spendDiffPct ?? null,
           ordersDiffPct: consistency.ordersDiffPct ?? null,
@@ -213,9 +226,44 @@ export async function POST(request: NextRequest) {
         }
       : null;
 
+    const batchConflict = new Error('upload batch conflict');
+    const revoked = new Error('upload scope changed');
     const createdReports: Array<{ id: string; reportType: string; rowCount: number }> = [];
     try {
       await prisma.$transaction(async (tx) => {
+        if (!await currentAdsEditor(tx, session.id) || !await tx.adAccount.findFirst({
+          where:{id:meta.accountId,updatedAt:account.updatedAt,platformCode:'amazon',
+            isActive:true,deletedAt:null,marketplace:{isActive:true}},select:{id:true}
+        })) throw revoked;
+        const prior = await tx.adReport.findMany({
+          where: { uploadBatchId: batchId },
+          select: { id:true, source:true, adAccountId: true, startDate: true, endDate: true, reportType: true },
+          take: 2,
+        });
+        if (prior.length > 1 || prior.some(r =>
+          r.source !== 'MANUAL_UPLOAD' || r.adAccountId !== meta.accountId ||
+          r.startDate.toISOString().slice(0, 10) !== meta.startDate ||
+          r.endDate.toISOString().slice(0, 10) !== meta.endDate ||
+          (r.reportType === 'SEARCH_TERM' ? !!searchArchived :
+            r.reportType === 'TARGETING' ? !!targetingArchived : true)
+        )) throw batchConflict;
+        if (prior.length === 1) {
+          const saved = await tx.adReport.findUniqueOrThrow({
+            where: {id: prior[0].id}, select:{summary:true,rawRows:true,rowCount:true},
+          });
+          const checked = (report: {summary:unknown;rawRows:unknown;rowCount:number|null} | undefined) => {
+            const summary = report?.summary as Record<string, unknown> | undefined;
+            if (!report || !summary || !Number.isFinite(summary.spend) || !Number.isFinite(summary.orders) ||
+                !Array.isArray(report.rawRows) || !report.rowCount || report.rawRows.length !== report.rowCount ||
+                report.rawRows.some(row => !row || typeof row !== 'object' || Array.isArray(row))) throw batchConflict;
+            return {summary, rawRows:report.rawRows, rowCount:report.rowCount, columns:[]} satisfies ParsedReport;
+          };
+          const old = checked(saved);
+          const incoming = checked(parseResult.reports.search ?? parseResult.reports.targeting);
+          consistencyCheck = computeConsistency(searchArchived ? incoming : old,
+            searchArchived ? old : incoming, meta.startDate, meta.endDate);
+          await tx.adReport.update({where:{id:prior[0].id},data:{consistencyCheck}});
+        }
         const build = (kind: 'search' | 'targeting', parsed: ParsedReportShape | undefined, archivedFile: typeof searchArchived) => {
           if (!parsed || !archivedFile) return;
           return {
@@ -234,7 +282,7 @@ export async function POST(request: NextRequest) {
             rowCount: parsed.rowCount,
             // 双报告都在时计算一致性；单份为 SQL NULL（Prisma Json? 字段用 DbNull）
             consistencyCheck:
-              consistencyCheck && searchArchived && targetingArchived
+              consistencyCheck && (prior.length || (searchArchived && targetingArchived))
                 ? (consistencyCheck as Prisma.InputJsonValue)
                 : Prisma.DbNull,
             analyzeStatus: 'UPLOADED',
@@ -250,37 +298,44 @@ export async function POST(request: NextRequest) {
           const r = await tx.adReport.create({ data: targetingData });
           createdReports.push({ id: r.id, reportType: r.reportType, rowCount: r.rowCount });
         }
-      });
+        for (const r of createdReports) {
+          await writeAdsAuditLog({
+            action: 'UPLOAD',
+            entityType: 'AdReport',
+            entityId: r.id,
+            userId: session.id,
+            details: {
+              batchId,
+              files: validated.map((v) => v.originalName),
+              reportType: r.reportType,
+              rowCount: r.rowCount,
+              consistency: consistencyCheck,
+            },
+            request,
+          }, tx);
+        }
+
+      }, {isolationLevel:'Serializable'});
     } catch (error) {
       // 事务失败：整体回滚（无半截报告），清理归档文件
       for (const a of archived) unlink(a.filePath).catch(() => {});
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'P2034') {
+        return errorResponse('报告批次正在更新，请核对已上传记录后重试。', 'UPLOAD_CONFLICT', 409);
+      }
+      if (error === batchConflict) {
+        return errorResponse('该批次已包含此报告或账户、日期不符，请新建批次。', 'BATCH_CONFLICT', 409);
+      }
+      if (error === revoked) return forbiddenResponse();
       console.error('报告落库失败:', error);
       return errorResponse('报告保存失败', 'INTERNAL_ERROR', 500);
     }
 
-    // 8. 审计（每份报告一条 UPLOAD，details 含 batchId/rowCount/一致性摘要，§10）
+    // 8. 汇总告警
     const warnings: string[] = [];
     if (consistencyCheck) {
       if (consistencyCheck.dateMismatch) warnings.push('报告内数据日期与填写日期不一致');
       if (consistencyCheck.warning) warnings.push('双报告花费口径偏差超过 15%，分析时将阻断');
     }
-    for (const r of createdReports) {
-      await writeAdsAuditLog({
-        action: 'UPLOAD',
-        entityType: 'AdReport',
-        entityId: r.id,
-        userId: session.id,
-        details: {
-          batchId,
-          files: validated.map((v) => v.originalName),
-          reportType: r.reportType,
-          rowCount: r.rowCount,
-          consistency: consistencyCheck,
-        },
-        request,
-      });
-    }
-
     // 9. 201 响应（§17-6：uploadBatchId, reports, warnings）
     return createdResponse(
       {

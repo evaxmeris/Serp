@@ -1,7 +1,7 @@
 const { jwtVerify, SignJWT } = require('jose');
 
 const token = 'eyJhbGciOiJIUzI1NiJ9.eyJpZCI6ImNtbmc3djNzZjAwMDBzOTZ5dHAybnhkcTYiLCJlbWFpbCI6ImFkbWluQHRyYWRlLWVycC5jb20iLCJuYW1lIjoiNTtO71+16WOh55CG5ZGYiLCJyb2xlIjoiQURNSU4iLCJpYXQiOjE3NDY4MDM0MjksImV4cCI6MTc3NjMyMzQyOX0=.MjhHTUpkN1F3ZXd4WVJhUVFGMmZpVjY5MDFxVzczNUFabm0xblFWbzNrUA==';
-const SECRET = new TextEncoder().encode('TradeERP_Dev_Secret_Key_2026');
+const SECRET = new TextEncoder().encode('REDACTED');
 
 async function verify() {
   try {

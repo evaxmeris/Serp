@@ -20,6 +20,7 @@
  */
 
 import { prisma } from '@/lib/prisma';
+import { weeklyOrders } from './workbench-weekly';
 import { buildReconcileReport, getReconcileThreshold } from '@/lib/overseas-reconcile';
 
 export type WorkbenchRole =
@@ -228,6 +229,7 @@ async function purchasingSection(): Promise<{ todos: WorkbenchTodo[]; summary: R
 
 /** 对账超阈值告警数：复用 reconcile 报表口径（本地可用 vs 平台可售，|diff| > 阈值） */
 async function countReconcileAlerts(): Promise<{
+  failedChecks: number;
   alertCount: number;
   threshold: number;
   combos: Array<{ warehouseCode: string; platformCode: string; alertCount: number }>;
@@ -247,6 +249,7 @@ async function countReconcileAlerts(): Promise<{
 
   const combos: Array<{ warehouseCode: string; platformCode: string; alertCount: number }> = [];
   let alertCount = 0;
+  let failedChecks = 0;
 
   for (const wh of warehouses) {
     for (const { platformCode } of platformCodes) {
@@ -267,12 +270,13 @@ async function countReconcileAlerts(): Promise<{
         }
       } catch (e) {
         // 单仓单平台失败不影响工作台整体（记日志继续）
+        failedChecks++;
         console.error(`[workbench] 对账统计失败 ${wh.code}/${platformCode}:`, e);
       }
     }
   }
 
-  return { alertCount, threshold, combos };
+  return { alertCount, threshold, combos, failedChecks };
 }
 
 async function countSyncFailures24h(): Promise<number> {
@@ -320,6 +324,7 @@ async function opsSection(): Promise<{
     ],
     summary: {
       reconcileThreshold: reconcile.threshold,
+      reconcileFailedChecks: reconcile.failedChecks,
       reconcileCombos: reconcile.combos,
       platformSyncFailures24h: syncFailures,
     },
@@ -520,6 +525,7 @@ async function globalSection(): Promise<{
       overseasReservedQty: overseasReserved,
       overseasAvailableQty: overseasTotal - overseasReserved,
       reconcileAlertCount: reconcile.alertCount,
+      reconcileFailedChecks: reconcile.failedChecks,
       platformSyncFailures24h: syncFailures,
       pendingReplenishmentSuggestions: pendingReplenishment,
       overdueReceivableCount: overdueReceivables._count,
@@ -657,6 +663,6 @@ export async function buildWorkbench(params: BuildWorkbenchParams): Promise<Work
   }
 
   // owner / admin
-  const s = await globalSection();
-  return { ...base, scope: 'global', todos: s.todos, alerts: s.alerts, summary: s.summary };
+  const [s, weekly] = await Promise.all([globalSection(), weeklyOrders(new Date(base.generatedAt))]);
+  return { ...base, scope: 'global', todos: s.todos, alerts: s.alerts, summary: { ...s.summary, weekly } };
 }

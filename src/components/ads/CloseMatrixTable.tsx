@@ -56,6 +56,8 @@ const PAGE_SIZE = 20;
 const OVERRIDE_ACTIONS = ['PAUSE', 'RAISE_BID', 'LOWER_BID', 'KEEP', 'NEGATE'] as const;
 
 interface OverrideDraft {
+  accountVersion?: string;
+  expectedUpdatedAt?: string;
   action: string;
   actionBid: string;
   actionReason: string;
@@ -88,7 +90,7 @@ export function CloseMatrixTable({ recommendationId, degraded = false }: CloseMa
   /** 勾选（乐观更新，勾选即持久化） */
   function toggle(row: AdKeywordRow) {
     updateKeyword.mutate(
-      { id: row.id, data: { isSelected: !row.isSelected } },
+      { id: row.id, data: { isSelected: !row.isSelected, expectedUpdatedAt: row.updatedAt, accountVersion: row.accountVersion } },
       {
         onError: (e) => toast.error(e.message || '勾选保存失败'),
       }
@@ -98,6 +100,8 @@ export function CloseMatrixTable({ recommendationId, degraded = false }: CloseMa
   function startEdit(row: AdKeywordRow) {
     setEditingId(row.id);
     setDraft({
+      accountVersion: row.accountVersion,
+      expectedUpdatedAt: row.updatedAt,
       action: row.overrideAction ?? row.action ?? NONE_VALUE,
       actionBid: String(row.overrideBid ?? row.actionBid ?? ''),
       actionReason: row.actionReason ?? '',
@@ -115,6 +119,8 @@ export function CloseMatrixTable({ recommendationId, degraded = false }: CloseMa
       await updateKeyword.mutateAsync({
         id: row.id,
         data: {
+          accountVersion: draft.accountVersion,
+          expectedUpdatedAt: draft.expectedUpdatedAt,
           action: draft.action,
           actionBid: bidNum,
           actionReason: draft.actionReason.trim() || undefined,
@@ -129,7 +135,7 @@ export function CloseMatrixTable({ recommendationId, degraded = false }: CloseMa
 
   function openDrill(row: AdKeywordRow) {
     // CLOSE_MATRIX 行 → Targeting 报告原始行；后端未返回引用时退化为行内 reportId
-    const reportId = result.data?.reports?.targeting?.id ?? row.reportId;
+    const reportId = row.reportId ?? result.data?.reports?.targeting?.id ?? null;
     setDrill({ row, reportId });
   }
 
@@ -211,6 +217,7 @@ export function CloseMatrixTable({ recommendationId, degraded = false }: CloseMa
                             onCheckedChange={() => toggle(row)}
                             aria-label="勾选执行"
                           />
+                        {row.needsReselection && row.isSelected && <span className="ml-1 text-xs font-medium text-amber-700">需重选</span>}
                         </TableCell>
                         {/* 投放词 + L2 重复提示 */}
                         <TableCell className="max-w-[200px]">

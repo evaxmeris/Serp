@@ -37,7 +37,7 @@ def _read_rows(path: str) -> list[dict]:
     if not raw:
         return []
     header_cells = raw[0]
-    header = [header_cells.get(i, '') for i in range(len(header_cells))]
+    header = [header_cells.get(i, '') for i in range(max(header_cells)+1)]
     out = []
     for r in raw[1:]:
         row = {}
@@ -75,7 +75,7 @@ def _match_col(row: dict) -> str:
 
 
 def _term_col(row: dict) -> str:
-    for k in ('客户搜索词', 'customerSearchTerm', 'searchTerm'):
+    for k in ('客户搜索词', 'Customer Search Term', 'Search Term', 'customerSearchTerm', 'searchTerm'):
         if k in row and row[k]:
             return str(row[k])
     return ''
@@ -88,11 +88,12 @@ def _bulk_ids(row: dict) -> dict:
         ks = str(k)
         if v in (None, ''):
             continue
-        if '活动编号' in ks or 'ampaign' in ks:
+        key = ''.join(ks.casefold().split())
+        if key in ('campaignid','广告活动id','活动编号','广告活动编号'):
             campaign_id = str(v)
-        elif '广告组编号' in ks or 'd Group' in ks:
+        elif key in ('adgroupid','广告组id','广告组编号'):
             adgroup_id = str(v)
-        elif ('关键词' in ks and 'ID' in ks) or '商品定向' in ks or '投放方案编号' in ks or '方案编号' in ks or 'arget ID' in ks or 'argeting ID' in ks:
+        elif key in ('keywordid','targetid','targetingid','producttargetingid','关键词id','商品定向id','投放方案编号','方案编号'):
             target_id = str(v)
     return {
         'amazonCampaignId': campaign_id,
@@ -146,7 +147,7 @@ def build_output(R: dict, search_path: str, targeting_path: str | None,
         if targeting_rows:
             row_idx = _find_row_index(
                 targeting_rows,
-                lambda r, t=tgt, m=mt: _norm_col(r) == t and _match_col(r) == m,
+                lambda r, t=tgt, m=mt.upper(): _norm_col(r) == t and _match_col(r) == m,
             )
             if row_idx is not None:
                 bulk = _bulk_ids(targeting_rows[row_idx])

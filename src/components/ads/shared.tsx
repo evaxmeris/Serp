@@ -8,7 +8,7 @@
  * 铁律：颜色走 shadcn 语义变量为主；徽章色阶按 FE 设计 §4.4/§4.5 固化文案着色。
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useLayoutEffect } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -20,7 +20,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Skeleton } from '@/components/ui/skeleton';
-import { useRawReportRow } from '@/hooks/use-ads';
+import { AdsApiError, useAdsReports, useRawReportRow } from '@/hooks/use-ads';
 import type { AdKeywordRow } from '@/types/ads';
 
 /** Select 占位值：Radix Select 禁止空串（UI 铁律 7） */
@@ -264,9 +264,10 @@ export interface RawRowDialogProps {
 
 export function RawRowDialog({ open, onOpenChange, row, reportId, onCopied }: RawRowDialogProps) {
   const rowIndex = row?.rawRowIndex ?? null;
-  const { data, isLoading, isError, error } = useRawReportRow(open ? reportId : null, open ? rowIndex : null);
+  const { data, isFetching, isPending, isError, error } = useRawReportRow(open ? reportId : null, open ? rowIndex : null);
 
-  const entries = data ? Object.entries(data) : [];
+  const isLoading = isFetching || (isPending && !!reportId);
+  const entries = open && !isLoading && !isError && data ? Object.entries(data) : [];
 
   const handleCopy = async () => {
     try {
@@ -369,4 +370,44 @@ export function RawRowDialog({ open, onOpenChange, row, reportId, onCopied }: Ra
       </DialogContent>
     </Dialog>
   );
+}
+
+export function reportOwnerLabel(report:import('@/types/ads').AdReportListItem){
+  if(report.source==='MANUAL_UPLOAD')return '手动导入'
+  if(report.binding==='mismatch')return '账户不符'
+  if(report.binding==='matched')return /^sp_[a-f0-9]{64}$/.test(report.id)?'账户匹配 · 版本 '+report.id.slice(0,15):'账户匹配'
+  return '打开时核验归属'
+}
+
+export function ReportPager({label,page,pages,change}:{label:string;page:number;pages:number;change:(page:number)=>void}){
+  if(page===1&&pages<=1)return null
+  return <nav aria-label={label} className="flex flex-wrap items-center gap-3 text-sm">
+    <button type="button" disabled={page<=1} className="underline disabled:opacity-50" onClick={()=>change(page-1)}>上一页</button>
+    <span>{label} · 第 {page} 页，共 {Math.max(1,pages)} 页</span>
+    <button type="button" disabled={page>=pages} className="underline disabled:opacity-50" onClick={()=>change(page+1)}>下一页</button>
+  </nav>
+}
+
+// 仅检查首条元数据。发现新版本时不替换正在复核的报告或已勾选的回执。
+export function ReportUpdates({accountId,accountVersion,firstId,apiOnly,refresh,onBlocked,page}:{
+  page:number;
+  onBlocked:()=>void;
+  accountId:string;accountVersion?:string;firstId?:string;apiOnly?:boolean;refresh:()=>Promise<unknown>
+}){
+  const latest=useAdsReports({accountId,source:apiOnly?'API':undefined,reportType:'SEARCH_TERM',limit:1},
+    {accountVersion,watchLatest:true})
+  const [busy,setBusy]=useState(false)
+  useLayoutEffect(()=>{
+    if(latest.error instanceof AdsApiError && [401,403,409].includes(latest.error.status))onBlocked()
+  },[latest.error,onBlocked])
+  const head=latest.data?.items[0]
+  // 各页持续核对账户权限，仅在首页比较第一条报告。
+  if(page!==1||!latest.isSuccess||!head||head.id===firstId)return null
+  return <div role="status" className="flex flex-wrap gap-2 rounded-md bg-muted p-3 text-sm">
+    <span>{apiOnly?'归档列表':'搜索词报告列表'}有更新。刷新后请核对报告期间和版本。</span>
+    <button type="button" className="underline" disabled={busy} onClick={async()=>{
+      setBusy(true)
+      try{await Promise.all([refresh(),latest.refetch()])}finally{setBusy(false)}
+    }}>刷新列表</button>
+  </div>
 }

@@ -1,3 +1,4 @@
+import { currentAdsViewer, currentAdsEditor, currentAdsAdmin } from '@/lib/ads/bid-market';
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { getUserFromRequest } from '@/lib/auth-unified';
@@ -100,7 +101,7 @@ async function requirePermission(request: NextRequest, code: string) {
   const session = await getUserFromRequest(request);
   if (!session) return { error: errorResponse('未认证，请先登录', 'UNAUTHORIZED', 401) };
   const ok = await hasPermission(session.id, code);
-  if (!ok) return { error: forbiddenResponse() };
+  if (!ok || (code === 'ads:admin' && !await currentAdsAdmin(prisma, session.id))) return { error: forbiddenResponse() };
   return { session };
 }
 
@@ -112,7 +113,9 @@ export const GET = withValidation(
       const auth = await requirePermission(request, 'ads:view');
       if (auth.error) return auth.error;
 
+      if (!await currentAdsViewer(prisma, auth.session.id)) return forbiddenResponse();
       const where: any = {
+        platformCode: 'amazon',
         deletedAt: null, // 软删除过滤（B12）
         ...(query.active !== undefined && { isActive: query.active }),
         ...(query.search && {
@@ -132,7 +135,18 @@ export const GET = withValidation(
       ]);
 
       // 凭据一律 maskCredential() 后回显，密文/明文不出接口（§9.2/§9.3 双保险）
-      const items = accounts.map((a) => maskAccount(a as AccountWithMarketplace));
+      if (!await currentAdsViewer(prisma, auth.session.id)) return forbiddenResponse();
+      const uid = auth.session.id;
+      const [admin, editor] = await Promise.all([
+        currentAdsAdmin(prisma, uid), currentAdsEditor(prisma, uid),
+      ]);
+      const access = {
+        live: admin && await hasPermission(uid, 'ads:admin'),
+        upload: editor && await hasPermission(uid, 'ads:edit'),
+        receipts: admin && editor,
+      };
+      if (!await currentAdsViewer(prisma, uid)) return forbiddenResponse();
+      const items = accounts.map((a) => ({ ...maskAccount(a as AccountWithMarketplace), accountVersion:a.updatedAt.toISOString(), access }));
       return listResponse(items, {
         page: query.page,
         limit: query.limit,
@@ -153,6 +167,10 @@ export const POST = withValidation(
     try {
       const auth = await requirePermission(request, 'ads:admin');
       if (auth.error) return auth.error;
+      if ([body.clientId, body.clientSecret, body.refreshToken].some(v => v?.trim()) &&
+          !/^[0-9a-f]{64}$/i.test(process.env.ENCRYPTION_KEY ?? '')) {
+        return errorResponse('服务器未配置有效加密密钥，无法保存广告凭据', 'ENCRYPTION_REQUIRED', 503);
+      }
       const session = auth.session;
 
       // 1. 站点必须存在（§4.2 步骤 1）
@@ -166,43 +184,49 @@ export const POST = withValidation(
         v && v.trim() !== '' ? encrypt(v) : null;
 
       try {
-        const account = await prisma.adAccount.create({
-          data: {
-            platformCode: 'amazon',
-            marketplaceId: body.marketplaceId,
-            name: body.name,
-            externalId: body.externalId ?? null,
-            clientId: encryptOrNull(body.clientId),
-            clientSecret: encryptOrNull(body.clientSecret),
-            refreshToken: encryptOrNull(body.refreshToken),
-            platformAccountId: body.platformAccountId ?? null,
-            isActive: body.isActive,
-            settings: (body.settings ?? {}) as object,
-          },
-          include: { marketplace: { select: { code: true, name: true, currency: true, adEndpoint: true } } },
-        });
+        const account = await prisma.$transaction(async tx => {
+          if (!await currentAdsAdmin(tx, session.id)) return null;
+          const account = await tx.adAccount.create({
+            data: {
+              platformCode: 'amazon',
+              marketplaceId: body.marketplaceId,
+              name: body.name,
+              externalId: body.externalId ?? null,
+              clientId: encryptOrNull(body.clientId),
+              clientSecret: encryptOrNull(body.clientSecret),
+              refreshToken: encryptOrNull(body.refreshToken),
+              platformAccountId: body.platformAccountId ?? null,
+              isActive: body.isActive,
+              settings: (body.settings ?? {}) as object,
+            },
+            include: { marketplace: { select: { code: true, name: true, currency: true, adEndpoint: true } } },
+          });
 
-        // 3. 审计：凭据只记「已加密」不记明文（§10）
-        await writeAdsAuditLog({
-          action: 'CREATE',
-          entityType: 'AdAccount',
-          entityId: account.id,
-          userId: session.id,
-          details: {
-            name: body.name,
-            marketplaceId: body.marketplaceId,
-            externalId: body.externalId ?? null,
-            clientId: body.clientId ? 'encrypted' : null,
-            clientSecret: body.clientSecret ? 'encrypted' : null,
-            refreshToken: body.refreshToken ? 'encrypted' : null,
-            isActive: body.isActive,
-            settings: body.settings ?? {},
-          },
-          request,
-        });
+          // 3. 审计：凭据只记「已加密」不记明文（§10）
+          await writeAdsAuditLog({
+            action: 'CREATE',
+            entityType: 'AdAccount',
+            entityId: account.id,
+            userId: session.id,
+            details: {
+              name: body.name,
+              marketplaceId: body.marketplaceId,
+              externalId: body.externalId ?? null,
+              clientId: body.clientId ? 'encrypted' : null,
+              clientSecret: body.clientSecret ? 'encrypted' : null,
+              refreshToken: body.refreshToken ? 'encrypted' : null,
+              isActive: body.isActive,
+              settings: body.settings ?? {},
+            },
+            request,
+          }, tx);
 
+          return account;
+        }, { isolationLevel: 'Serializable' });
+        if (!account) return forbiddenResponse();
         return createdResponse(maskAccount(account as AccountWithMarketplace), '广告账户创建成功');
       } catch (error: any) {
+        if (error?.code === 'P2034') return conflictResponse('账户状态已变化，请刷新重试', 'CONFLICT');
         // 4. 唯一冲突（platformCode+marketplaceId）→ 409（§4.2 步骤 4）
         if (error?.code === 'P2002') {
           return conflictResponse('该站点已绑定广告账户', 'CONFLICT');

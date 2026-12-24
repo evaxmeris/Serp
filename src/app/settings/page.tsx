@@ -136,15 +136,17 @@ export default function SettingsPage() {
   };
 
   const openConfigDialog = async (platform: any) => {
-    setSelectedPlatform(platform);
+    setShowSecrets(false);setTestResult(null);
     try {
-      const response = await fetch(`/api/sync/config?platformCode=${platform.code}`);
+      const response = await fetch(`/api/sync/config?platformCode=${encodeURIComponent(platform.code)}&marketplaceId=${encodeURIComponent(platform.marketplaceId??'')}`);
       const data = await response.json();
+      if(!data.success&&response.status!==404)return toast.error('无法读取配置，请检查权限')
+      setSelectedPlatform(platform)
       if (data.success && data.data.config) {
         setConfigForm({
           enabled: data.data.config.enabled,
           syncIntervalMin: data.data.config.syncIntervalMin,
-          credentials: data.data.config.credentials || {},
+          credentials: {},
         });
       } else {
         setConfigForm({
@@ -155,7 +157,7 @@ export default function SettingsPage() {
       }
       setConfigDialogOpen(true);
     } catch {
-      setConfigDialogOpen(true);
+      toast.error('读取配置失败');
     }
   };
 
@@ -165,7 +167,7 @@ export default function SettingsPage() {
       const response = await fetch('/api/sync/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ platformCode: selectedPlatform.code, ...configForm }),
+        body: JSON.stringify({ platformCode: selectedPlatform.code, marketplaceId:selectedPlatform.marketplaceId??'', ...configForm }),
       });
       const data = await response.json();
       if (data.success) {
@@ -189,7 +191,7 @@ export default function SettingsPage() {
       const res = await fetch('/api/sync/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ platformCode: selectedPlatform.code }),
+        body: JSON.stringify({ platformCode: selectedPlatform.code,marketplaceId:selectedPlatform.marketplaceId??'' }),
       });
       const data = await res.json();
       if (data.success) {
@@ -307,12 +309,12 @@ export default function SettingsPage() {
                   <div className="grid gap-4 md:grid-cols-2">
                     {syncPlatforms.map((platform: any) => (
                       <div
-                        key={platform.code}
+                        key={platform.code+':'+(platform.marketplaceId??'')}
                         className="flex items-center justify-between p-4 bg-zinc-50 dark:bg-zinc-800/50 rounded-lg border border-zinc-200 dark:border-zinc-700"
                       >
                         <div className="flex-1">
                           <div className="flex items-center gap-2">
-                            <span className="font-medium">{platform.name}</span>
+                            <span className="font-medium">{platform.name} {platform.marketplaceId}</span>
                             {platform.enabled ? (
                               <Badge className="bg-green-100 text-green-700 text-xs">已启用</Badge>
                             ) : (
@@ -336,9 +338,12 @@ export default function SettingsPage() {
                               一键授权
                             </Button>
                           )}
+                          {platform.code === 'amazon' && <Button asChild variant="outline" size="sm">
+                            <a href="/ads/sites">广告接口（Ads API）</a>
+                          </Button>}
                           <Button variant="outline" size="sm" onClick={() => openConfigDialog(platform)}>
                             <Settings className="h-4 w-4 mr-1" />
-                            配置
+                            {platform.code === 'amazon' ? '订单与库存（SP-API）' : '配置'}
                           </Button>
                         </div>
                       </div>
@@ -382,6 +387,7 @@ export default function SettingsPage() {
                 {selectedPlatform?.code === 'alibaba' && (
                   <div className="space-y-4">
                   <h4 className="font-medium">阿里国际站 API 凭据</h4>
+                  <p className="text-sm">已保存的凭据不回显，留空保留原值。</p>
                     <div className="space-y-2">
                       <Label htmlFor="appKey">App Key</Label>
                       <Input
@@ -447,7 +453,7 @@ export default function SettingsPage() {
                       <Label htmlFor="callbackUrl">OAuth 回调地址</Label>
                       <Input
                         id="callbackUrl"
-                        value={configForm.credentials.callbackUrl || 'https://serp.cpolar.cn/api/auth/alibaba/callback'}
+                        value={configForm.credentials.callbackUrl ?? selectedPlatform?.callbackUrl ?? ''}
                         onChange={(e) => setConfigForm({
                           ...configForm,
                           credentials: { ...configForm.credentials, callbackUrl: e.target.value },
@@ -460,7 +466,8 @@ export default function SettingsPage() {
                     </div>
                   </div>
                 )}
-                {['tiktok', 'amazon', 'shopify'].includes(selectedPlatform?.code) && (
+                {selectedPlatform?.code === 'amazon' && <p>此处管理订单与库存同步。广告使用独立授权，请前往 <a className="underline" href="/ads/sites">广告站点配置</a>。</p>}
+                {['tiktok', 'shopify'].includes(selectedPlatform?.code) && (
                   <div className="rounded-lg bg-yellow-50 p-4 text-sm text-yellow-800">
                     <AlertTriangle className="h-4 w-4 inline mr-2" />
                     {selectedPlatform.name} 适配器尚未实现，敬请期待

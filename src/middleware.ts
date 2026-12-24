@@ -1,9 +1,10 @@
+import { jwtVerify } from 'jose';
 import { NextResponse, type NextRequest } from 'next/server';
 
 /**
  * Next.js 中间件 - 认证和路由控制
  */
-export function middleware(request: NextRequest) {
+export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
   const method = request.method;
 
@@ -63,7 +64,17 @@ export function middleware(request: NextRequest) {
 
   if (isPublicPath) {
     if (authToken && (pathname === '/login' || pathname === '/register')) {
-      return NextResponse.redirect(new URL('/', request.url));
+      // A stale cookie must not prevent a fresh login after a server/key change.
+      const secret = process.env.NEXTAUTH_SECRET;
+      if (!secret || (pathname === '/login' && request.nextUrl.searchParams.get('reauth') === '1')) {
+        return NextResponse.next();
+      }
+      try {
+        await jwtVerify(authToken, new TextEncoder().encode(secret), { algorithms: ['HS256'] });
+        return NextResponse.redirect(new URL('/', request.url));
+      } catch {
+        return NextResponse.next();
+      }
     }
     return NextResponse.next();
   }

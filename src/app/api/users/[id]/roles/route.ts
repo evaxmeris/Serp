@@ -1,3 +1,5 @@
+import {roleSnapshot,auditRoleChange} from '@/lib/user-role-audit';
+import {hasPermission,invalidateUserPermissionsCache} from '@/lib/permissions';
 import { getUserFromRequest } from '@/lib/auth-unified';
 import { errorResponse, successResponse, notFoundResponse } from '@/lib/api-response';
 import type { NextRequest } from 'next/server';
@@ -19,6 +21,9 @@ export async function POST(
       return errorResponse('未认证，请先登录', 'UNAUTHORIZED', 401);
     }
 
+    if (!await hasPermission(session.id, 'user:assign-role')) {
+      return errorResponse('缺少分配用户角色权限', 'FORBIDDEN', 403);
+    }
     const { id } = await params;
     const body = await request.json();
     const v = validateOrReturn(z.object({
@@ -33,48 +38,29 @@ export async function POST(
       ? v.data.primaryRoleId
       : roleIds[0];
 
-    // 检查用户是否存在
-    const user = await prisma.user.findUnique({
-      where: { id },
-    });
+    const response = await prisma.$transaction(async tx => {
+      const user = await tx.user.findUnique({ where: { id }, select: { id: true } });
+      if (!user) return notFoundResponse('User');
 
-    if (!user) {
-      return notFoundResponse('User');
-    }
-
-    // 删除现有的角色分配
-    await prisma.userRole.deleteMany({
-      where: { userId: id },
-    });
-
-    // 创建新的角色分配
-    if (roleIds.length > 0) {
-      // 验证所有角色ID是否存在
-      const existingRoles = await prisma.role.findMany({
-        where: { id: { in: roleIds } },
-        select: { id: true },
-      });
-
-      const validIds = existingRoles.map(r => r.id);
-
-      await prisma.userRole.createMany({
-        data: validIds.map((roleId) => ({
-          userId: id,
-          roleId,
-          isPrimary: roleId === primaryRoleId,
-        })),
-      });
-    }
-
-    // 返回更新后的角色列表
-    const updatedUserRoles = await prisma.userRole.findMany({
-      where: { userId: id },
-      include: { role: true },
-    });
-
-    const roles = updatedUserRoles.map(ur => ur.role);
-
-    return successResponse(roles, '角色分配成功');
+      const ids = [...new Set(roleIds)];
+      const roles = await tx.role.findMany({ where: { id: { in: ids } } });
+      if (roles.length !== ids.length) {
+        return errorResponse('包含无效角色', 'INVALID_ROLE', 400);
+      }
+      const before = await roleSnapshot(tx, id);
+      const unchanged = before.length === ids.length && before.every(r =>
+        ids.includes(r.roleId) && r.isPrimary === (r.roleId === primaryRoleId));
+      if (!unchanged) {
+        await tx.userRole.deleteMany({ where: { userId: id } });
+        if (ids.length) await tx.userRole.createMany({
+          data: ids.map(roleId => ({ userId: id, roleId, isPrimary: roleId === primaryRoleId })),
+        });
+        await auditRoleChange(tx, session.id, id, before);
+      }
+      return successResponse(roles, '角色分配成功');
+    }, { isolationLevel: 'Serializable' });
+    if (response.ok) invalidateUserPermissionsCache(id);
+    return response;
   } catch (error) {
     console.error('Error assigning user roles:', error);
     return errorResponse('Failed to assign roles', 'INTERNAL_ERROR', 500);
@@ -110,7 +96,7 @@ export async function GET(
       include: { role: true },
     });
 
-    const roles = userRoles.map(ur => ur.role);
+    const roles = userRoles.map(ur => ({ ...ur.role, isPrimary: ur.isPrimary }));
 
     return successResponse(roles);
   } catch (error) {

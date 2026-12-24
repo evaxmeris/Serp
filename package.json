@@ -1,9 +1,10 @@
 {
   "name": "trade-erp",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "private": true,
   "scripts": {
     "dev": "NODE_OPTIONS='--max-old-space-size=4096' next dev",
+    "dev:ads-review": "ADS_REPORT_GRANTS_DEV=1 ADS_REPORT_TICK_DEV=0 ADS_REPORT_DAY_DEV=0 npm run dev -- -H 127.0.0.1 -p 3001",
     "build": "next build",
     "start": "next start",
     "lint": "eslint",

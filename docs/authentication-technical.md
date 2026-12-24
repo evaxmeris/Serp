@@ -390,7 +390,7 @@ async function handleLogout() {
 
 | 变量名 | 说明 | 示例 |
 |--------|------|------|
-| `NEXTAUTH_SECRET` | JWT 签名密钥，必须 ≥ 32 字符 | `your-secret-key-here-min-32-chars-long` |
+| `NEXTAUTH_SECRET` | JWT 签名密钥，必须 ≥ 32 字符 | `REDACTED` |
 | `NEXTAUTH_URL` | 站点 URL，必须与实际访问地址一致 | `https://your-domain.com` |
 
 ### 开发环境示例 (`.env.local`):
@@ -398,7 +398,7 @@ async function handleLogout() {
 ```bash
 DATABASE_URL="postgresql://..."
 NEXTAUTH_URL="http://localhost:3001"
-NEXTAUTH_SECRET="TradeERP_Dev_Secret_Key_2026"
+NEXTAUTH_SECRET="REDACTED"
 ```
 
 ### 生产环境示例 (`.env.production`):
@@ -468,7 +468,7 @@ NEXTAUTH_URL="https://your actual domain.com"
 
 **修复**: 在 `.env.local` 或 `.env.production` 中添加：
 ```bash
-NEXTAUTH_SECRET="your-secret-key-here-min-32-chars-long"
+NEXTAUTH_SECRET="REDACTED"
 ```
 
 ---

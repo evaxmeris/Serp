@@ -9,13 +9,16 @@ import { getUserFromRequest } from '@/lib/auth-unified';
 import { errorResponse, successResponse } from '@/lib/api-response';
 import { prisma } from '@/lib/prisma';
 import { platformRegistry } from '@/lib/sync';
-import { decryptCredentials, encryptCredentials } from '@/lib/crypto-utils';
+import { decryptCredentials } from '@/lib/crypto-utils';
+
+import {mayConfigure,sealedCredentials} from '@/lib/sync/config-security'
 
 export async function POST(request: NextRequest) {
   try {
     const session = await getUserFromRequest(request);
     if (!session) return errorResponse('未认证，请先登录', 'UNAUTHORIZED', 401);
 
+    if(!await mayConfigure(session.id))return errorResponse('权限不足','FORBIDDEN',403)
     const body = await request.json();
     const { platformCode, marketplaceId } = body;
 
@@ -69,10 +72,9 @@ export async function POST(request: NextRequest) {
     const newRefreshToken = (authResult as any).newRefreshToken;
     if (refreshedToken) {
       await prisma.platformSyncConfig.update({
-        where: { id: config.id },
+        where: { id: config.id, updatedAt:config.updatedAt },
         data: {
-          credentials: encryptCredentials({
-            ...credentials,
+          credentials: sealedCredentials(config.credentials,{
             accessToken: refreshedToken,
             ...(newRefreshToken ? { refreshToken: newRefreshToken } : {}),
           }),
@@ -91,14 +93,14 @@ export async function POST(request: NextRequest) {
       return successResponse({
         connected: false,
         message: '连接失败',
-        details: authResult.error || '未知错误',
+        details: null,
       });
     }
 
   } catch (error) {
-    console.error('[Sync Test] 测试失败:', error);
+
     return errorResponse(
-      error instanceof Error ? error.message : '测试连接失败',
+      '测试连接失败',
       'TEST_FAILED',
       500
     );

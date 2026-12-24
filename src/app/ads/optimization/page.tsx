@@ -5,8 +5,13 @@
  * 上传卡 → 账户总览 → 族级 Tabs → 四区 Tabs → 执行摘要 + 批量表按钮
  * 组件内部自取数据（useAdsReportResult/useAdsKeywords），页面只编排 + 传 recommendationId
  */
-import { useState } from 'react';
-import { useAdsAccounts, useAdsApiStatus } from '@/hooks/use-ads';
+import { useAdsAccounts } from '@/hooks/use-ads';
+import { useIsMutating } from '@tanstack/react-query';
+import { AnalysisHistory } from '@/components/ads/AnalysisHistory';
+import { Fragment, useState, useRef } from 'react';
+import { LiveCampaigns, type OpenLiveGroup } from '@/components/ads/LiveCampaigns';
+import { BidRehearsal } from '@/components/ads/BidRehearsal';
+
 import { ReportUploadCard } from '@/components/ads/ReportUploadCard';
 import { AccountSummaryCards } from '@/components/ads/AccountSummaryCards';
 import { FamilyOverviewTable } from '@/components/ads/FamilyOverviewTable';
@@ -17,15 +22,68 @@ import { ExpandKeywordsTable } from '@/components/ads/ExpandKeywordsTable';
 import { LayerCheckPanel } from '@/components/ads/LayerCheckPanel';
 import { ExecutionSummaryBar } from '@/components/ads/ExecutionSummaryBar';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Card, CardContent } from '@/components/ui/card';
+
+
+function SelectionPreview({accountId,accountVersion,recommendationId}:{accountId:string;accountVersion?:string;recommendationId:string}) {
+  const [message,setMessage]=useState('')
+  const [issues,setIssues]=useState<{line:number;reason:string}[]>([])
+  const [busy,setBusy]=useState(false)
+  async function preview(){
+    setIssues([])
+    setBusy(true)
+    setMessage('')
+    try {
+      const response=await fetch('/api/v1/ads/api',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({accountId,accountVersion,recommendationId,confirm:false})})
+      const {data,message}=await response.json()
+      if(!response.ok || data?.executable!==false) setMessage(message || '预检失败')
+      else {
+        setIssues(data.issues ?? [])
+        setMessage(`本次快照共 ${data.total} 行，提价 ${data.raise}，降价 ${data.lower}，重复目标 ${data.duplicate}，数据或方向异常 ${data.invalid}，其他操作 ${data.other}。更改勾选后请重新预检。`)
+      }
+    } catch { setMessage('预检失败，请重新检查连接。') }
+    finally { setBusy(false) }
+  }
+  return <section className="rounded-lg border p-4 text-sm">
+    <button type="button" disabled={busy || !accountId} onClick={preview}
+      className="rounded-md bg-primary px-4 py-2 text-primary-foreground disabled:opacity-50">
+      {busy?'正在预检…':'预检已勾选的调价'}
+    </button>
+    <p className="mt-2">仅检查美站目标、出价和方向，未核算预算与利润。不会提交到亚马逊。</p>
+    <p role="status">{message}</p>
+    {issues.length>0 && <div className="mt-3 max-h-64 overflow-auto">
+      <table className="w-full text-left">
+        <caption className="text-left">勾选清单异常（按导出顺序，最多显示 20 行）</caption>
+        <thead><tr><th scope="col">清单行号</th><th scope="col">需复核原因</th></tr></thead>
+        <tbody>{issues.map(issue=><tr key={issue.line} className="border-t">
+          <th scope="row" className="py-1">{issue.line}</th><td>{issue.reason}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>}
+  </section>
+}
 
 export default function AdsOptimizationPage() {
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
+  const accounts = useAdsAccounts({active:true});
+  const selected = accounts.isError ? undefined : accounts.data?.items.find(a=>a.id===selectedAccountId);
+  const accountKey=JSON.stringify([selectedAccountId,selected?.accountVersion,!!selected,selected?.access])
+  return <AccountWorkspace key={accountKey} accounts={accounts} selectedAccountId={selectedAccountId}
+    setSelectedAccountId={setSelectedAccountId} accountKey={accountKey}/>
+}
+
+// 重新绑定时同时卸载历史详情、勾选和导出预览，旧回调仅能更新已卸载的工作区。
+function AccountWorkspace({accounts,selectedAccountId,setSelectedAccountId,accountKey}:{
+  accounts:ReturnType<typeof useAdsAccounts>;selectedAccountId:string;setSelectedAccountId:(id:string)=>void;accountKey:string
+}) {
+  const saving = useIsMutating({mutationKey:['ads-keyword-edit']})>0;
+  const selected = accounts.isError ? undefined : accounts.data?.items.find(a=>a.id===selectedAccountId);
+  const [hasBaseline,setHasBaseline]=useState(false)
+  const lookup=useRef<OpenLiveGroup>(null)
   const [activeRecommendationId, setActiveRecommendationId] = useState<string | null>(null);
   const [degraded, setDegraded] = useState(false);
 
-  const { data: accounts } = useAdsAccounts({});
-  const { data: apiStatus } = useAdsApiStatus(selectedAccountId || null);
+
 
   const handleAnalyzed = (recId: string, isDegraded?: boolean) => {
     setActiveRecommendationId(recId);
@@ -43,34 +101,24 @@ export default function AdsOptimizationPage() {
       <div>
         <h1 className="text-2xl font-semibold">投流优化中心</h1>
         <p className="text-sm text-muted-foreground">
-          上传搜索词 + Targeting 双报告，v20 决策引擎分析 → 勾选执行清单 → 下载批量操作表
+          {selected?.access?.live===false?'当前可复核已导入的搜索词报告。':'美国站可直接读取搜索词报告，筛选并导出复核清单。'}调价和否定由运营在亚马逊后台执行。
         </p>
       </div>
 
-      {/* M2 API 接入状态提示条 */}
-      {apiStatus && (
-        <div className={`rounded-md border px-3 py-2 text-sm ${apiStatus.configured ? 'border-green-300 bg-green-50 text-green-800' : 'border-amber-300 bg-amber-50 text-amber-800'}`}>
-          {apiStatus.configured
-            ? `✅ Ads API 已配置（${apiStatus.marketplace} / ${apiStatus.profileId}）：可自动拉取报告与执行（dry-run 默认）`
-            : `ℹ️ ${apiStatus.message}`}
-        </div>
-      )}
 
       {/* 1. 上传/分析驱动区 */}
-      <ReportUploadCard
+      <ReportUploadCard hasBaseline={hasBaseline} key={accountKey} openLiveGroup={(ref,kind,review)=>lookup.current?.(ref,kind,review)??'请先核对美国站实时读取权限。'} accounts={accounts}
         accountId={selectedAccountId}
         onAccountChange={handleAccountChange}
         onAnalyzed={handleAnalyzed}
       />
 
-      {activeRecommendationId == null ? (
-        <Card>
-          <CardContent className="py-16 text-center text-muted-foreground">
-            上传报告并点击「开始分析」后展示决策结果
-          </CardContent>
-        </Card>
-      ) : (
-        <>
+      {selected && <AnalysisHistory key={'history-'+selectedAccountId} accountId={selectedAccountId}
+        selected={activeRecommendationId} disabled={saving} onOpen={handleAnalyzed} />}
+      {selected?.marketplace?.code==='US'&&selected.access?.live!==false&&<LiveCampaigns accountName={selected.name} onBaseline={setHasBaseline} accountVersion={selected.accountVersion} lookup={lookup} key={'campaigns-'+accountKey} accountId={selectedAccountId} />}
+      <details><summary className="cursor-pointer">模拟练习 · 不使用真实投放数据</summary><BidRehearsal/></details>
+      {!selected || activeRecommendationId == null ? null : (
+        <Fragment key={activeRecommendationId}>
           {/* 2. 账户总览 */}
           <AccountSummaryCards recommendationId={activeRecommendationId} accountId={selectedAccountId} />
 
@@ -79,7 +127,7 @@ export default function AdsOptimizationPage() {
 
           {/* 4. 四区 Tabs */}
           <Tabs defaultValue="closeMatrix">
-            <TabsList>
+            <TabsList className="h-auto max-w-full flex-wrap">
               <TabsTrigger value="closeMatrix">关闭矩阵</TabsTrigger>
               <TabsTrigger value="negate">否定清单</TabsTrigger>
               <TabsTrigger value="expand">拓词</TabsTrigger>
@@ -93,7 +141,7 @@ export default function AdsOptimizationPage() {
             </TabsContent>
             <TabsContent value="expand">
               <ExpandTable recommendationId={activeRecommendationId} />
-              <ExpandKeywordsTable recommendationId={activeRecommendationId} />
+              <ExpandKeywordsTable key={activeRecommendationId} recommendationId={activeRecommendationId} />
             </TabsContent>
             <TabsContent value="layer">
               <LayerCheckPanel recommendationId={activeRecommendationId} degraded={degraded} />
@@ -101,8 +149,11 @@ export default function AdsOptimizationPage() {
           </Tabs>
 
           {/* 5. 执行摘要 + 批量表 */}
-          <ExecutionSummaryBar recommendationId={activeRecommendationId} degraded={degraded} />
-        </>
+          {selected.access?.upload===false ? <p role="status">调价预检和批量表导出需要广告编辑权限。</p> : <>{saving ? <p role="status">正在保存勾选和改价，保存完成后请重新预检。</p> :
+            <SelectionPreview accountVersion={selected.accountVersion} key={selectedAccountId+":"+activeRecommendationId} accountId={selectedAccountId} recommendationId={activeRecommendationId} />}
+          <ExecutionSummaryBar accountVersion={selected.accountVersion} key={JSON.stringify([selectedAccountId,activeRecommendationId])} accountId={selectedAccountId} recommendationId={activeRecommendationId} degraded={degraded} />
+          </>}
+        </Fragment>
       )}
     </div>
   );

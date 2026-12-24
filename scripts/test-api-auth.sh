@@ -19,7 +19,7 @@ echo "用户 ID: $USER_ID"
 echo -e "\n2️⃣ 生成测试 token..."
 TOKEN=$(node -e "
 const { SignJWT } = require('jose');
-const SECRET = new TextEncoder().encode('TradeERP_Dev_Secret_Key_2026');
+const SECRET = new TextEncoder().encode('REDACTED');
 new SignJWT({
   id: '$USER_ID',
   email: 'admin@trade-erp.com',

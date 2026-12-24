@@ -1,5 +1,5 @@
 const { SignJWT } = require('jose');
-const SECRET = new TextEncoder().encode('TradeERP_Dev_Secret_Key_2026');
+const SECRET = new TextEncoder().encode('REDACTED');
 
 async function createToken() {
   const token = await new SignJWT({

@@ -231,7 +231,8 @@ export function mapUnifiedOrderToPlatformOrderUpdate(
     orderedAt: order.createdAt,
     currency: order.currency || 'USD',
     totalAmount: order.totalAmount,
-    items: order.items.map(item => ({
+    // Amazon 订单列表不含行项目，更新订单头时保留已核验的 SKU 明细。
+    items: order.platformCode==='amazon' && order.items.length===0 ? undefined : order.items.map(item => ({
       platformProductId: item.platformProductId,
       productName: item.productName,
       sku: item.sku || null,

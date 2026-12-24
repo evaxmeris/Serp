@@ -149,14 +149,13 @@ export default function RootLayoutContent({ children }: RootLayoutContentProps) 
         {/* 主内容区 - 响应式调整左边距 */}
         <main
           className={cn(
-            'min-h-screen transition-all duration-300 ease-in-out pt-16',
+            'erp-main min-w-0 min-h-screen transition-all duration-300 ease-in-out pt-16',
             // 移动端：无左边距
             'pl-0',
             // 平板及以上：根据折叠状态调整
-            'lg:pl-16',
             sidebarCollapsed
-              ? 'lg:pl-16'      // 折叠状态：64px
-              : 'lg:pl-64'      // 展开状态：256px
+              ? 'md:pl-16'      // 折叠状态：64px
+              : 'md:pl-64'      // 展开状态：256px
           )}
         >
           {children}

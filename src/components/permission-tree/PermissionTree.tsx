@@ -33,6 +33,8 @@ interface PermissionTreeProps {
 }
 
 export type Permission = {
+  code?: string;
+  isActive?: boolean;
   id: string;
   name: string;
   displayName: string;
@@ -48,7 +50,7 @@ function buildPermissionTree(permissions: Permission[]): PermissionNode[] {
   // 按模块分组
   permissions.forEach(perm => {
     const parts = perm.name.split(':');
-    const module = perm.module;
+    const module = (perm.code??perm.name).startsWith('ads:account:')?'ads-scopes':perm.module;
     const type = parts.length > 1 ? parts[1] : 'action';
     
     if (!moduleMap.has(module)) {
@@ -61,7 +63,7 @@ function buildPermissionTree(permissions: Permission[]): PermissionNode[] {
       displayName: perm.displayName,
       module: perm.module,
       description: perm.description,
-      type: getPermissionType(type),
+      type: module==='ads-scopes'?'data':getPermissionType(type),
       children: [],
     });
   });
@@ -97,6 +99,8 @@ function getPermissionType(typeStr: string): PermissionNode['type'] {
 
 function getModuleDisplayName(module: string): string {
   const map: Record<string, string> = {
+    ads: '广告管理',
+    'ads-scopes': '广告账户范围（逐项选择）',
     // 基础资料
     customer: '客户管理',
     supplier: '供应商管理',
@@ -237,25 +241,15 @@ export default function PermissionTree({
   };
 
   const handleCheck = (node: PermissionNode, checked: boolean) => {
-    let newSelected = [...selectedIds];
-
-    // 递归收集所有子节点 ID
-    const collectChildIds = (n: PermissionNode, ids: string[]) => {
-      if (n.type !== 'module' && n.type !== 'menu') {
-        if (checked) {
-          if (!ids.includes(n.id)) ids.push(n.id);
-        } else {
-          ids = ids.filter(id => id !== n.id);
-        }
-      }
-      if (n.children) {
-        n.children.forEach(child => collectChildIds(child, ids));
-      }
-      return ids;
-    };
-
-    newSelected = collectChildIds(node, newSelected);
-    onChange(newSelected);
+    if(node.id==='module:ads-scopes')return
+    const next=new Set(selectedIds)
+    const apply=(item:PermissionNode)=>{
+      if(item.children?.length)item.children.forEach(apply)
+      else if(checked)next.add(item.id)
+      else next.delete(item.id)
+    }
+    apply(node)
+    onChange([...next])
   };
 
   // 键盘导航处理
@@ -352,6 +346,7 @@ export default function PermissionTree({
         >
           <div className="flex items-center">
             <Checkbox
+              disabled={node.id==='module:ads-scopes'}
               checked={checked}
               data-state={indeterminate ? 'indeterminate' : checked ? 'checked' : 'unchecked'}
               onCheckedChange={(checked) => handleCheck(node, checked as boolean)}

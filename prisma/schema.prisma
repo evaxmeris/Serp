@@ -3231,3 +3231,57 @@ model ReplenishmentSuggestion {
   @@index([productId])
   @@map("replenishment_suggestions")
 }
+
+model AdOrganicMetric {
+  id                    String   @id @default(cuid())
+  asin                  String
+  marketplaceId         String   @default("ATVPDKIKX0DER")
+  date                  DateTime @db.Date
+  sessions              Int?
+  pageViews             Int?
+  unitsOrdered          Int?
+  orderedProductSales   Float?
+  unitSessionPercentage Float?
+  buyBoxPercentage      Float?
+  source                String   @default("SP_API_OFFICIAL") // SP_API_OFFICIAL / THIRD_PARTY_ESTIMATE
+  createdAt             DateTime @default(now())
+
+  @@unique([asin, marketplaceId, date])
+  @@index([marketplaceId, date])
+  @@map("ad_organic_metric")
+}
+
+model AdKeywordShare {
+  id                  String   @id @default(cuid())
+  searchQuery         String
+  asin                String
+  marketplaceId       String   @default("ATVPDKIKX0DER")
+  periodType          String   // WEEK / MONTH
+  periodStart         DateTime @db.Date
+  searchQueryVolume   Int?
+  asinImpressionShare Float?
+  asinClickShare      Float?
+  asinPurchaseShare   Float?
+  totalPurchaseRate   Float?
+  source              String   @default("SP_API_OFFICIAL")
+  createdAt           DateTime @default(now())
+
+  @@unique([searchQuery, asin, marketplaceId, periodType, periodStart])
+  @@map("ad_keyword_share")
+}
+
+model WorkbenchItem {
+  id        String   @id @default(cuid())
+  creatorId String
+  kind      String
+  title     String
+  status    String   @default("TODO")
+  note      String   @default("")
+  version   Int      @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([creatorId, updatedAt])
+  @@index([kind, status])
+  @@map("workbench_items")
+}

@@ -101,7 +101,7 @@ source ".env.local"
 export NEXTAUTH_SECRET
 TOKEN=$(node -e "
 const { SignJWT } = require('jose');
-const SECRET = new TextEncoder().encode(process.env.NEXTAUTH_SECRET || 'TradeERP_Dev_Secret_Key_2026');
+const SECRET = new TextEncoder().encode(process.env.NEXTAUTH_SECRET || 'REDACTED');
 new SignJWT({
   id: '$USER_ID',
   email: 'admin@trade-erp.com',
@@ -252,7 +252,7 @@ echo "----------------------------------------"
 TEST_USER_ID="test-user-001"
 USER_TOKEN_NORMAL=$(node -e "
 const { SignJWT } = require('jose');
-const SECRET = new TextEncoder().encode('${NEXTAUTH_SECRET:-TradeERP_Dev_Secret_Key_2026}');
+const SECRET = new TextEncoder().encode('${NEXTAUTH_SECRET:-REDACTED}');
 new SignJWT({
   id: '$TEST_USER_ID',
   email: 'user@test.com',

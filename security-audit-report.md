@@ -54,8 +54,8 @@
 - 以下 v1 路由只做了简单认证但没有权限检查：products, suppliers, purchase-orders, shipments, outbound-orders, warehouses, settings, reimbursements, audit-logs, user-preferences
 
 ### 5. P1 — JWT 密钥强度弱，存在泄露风险
-- `.env.production:6` — `JWT_SECRET=trade-...ment`（规律性字符串，非随机生成）
-- `.env.production:7` — `NEXTAUTH_SECRET=trade-...ment`（同上）
+- `.env.production:6` — `JWT_SECRET=REDACTED`（规律性字符串，非随机生成）
+- `.env.production:7` — `NEXTAUTH_SECRET=REDACTED`（同上）
 - 代码 `src/lib/auth-api.ts:56` / `auth-simple.ts:60,108` 等处使用 `SECRET=***` 占位符（早期可能有硬编码密钥）
 - `.env.local` 已提交到 git（虽然被 `.gitignore` 保护，但需确认）
 
@@ -84,7 +84,7 @@
 | 10 | v1/settings 无 RBAC | src/app/api/v1/settings/route.ts | 1-40 | 仅 getUserFromRequest |
 | 11 | v1/reimbursements 无 RBAC | src/app/api/v1/reimbursements/route.ts | 1-29 | 仅简单认证 |
 | 12 | 4 套认证系统并存 | src/lib/auth*.ts + middleware/auth.ts | 全局 | auth-api, auth-simple, auth-unified, middleware/auth 全部活跃 |
-| 13 | JWT 密钥非随机 | .env.production | 6-7 | `trade-...ment` 模式字符串 |
+| 13 | JWT 密钥非随机 | .env.production | 6-7 | `REDACTED` 模式字符串 |
 | 14 | auth-simple 废弃但仍存在 | src/lib/auth-simple.ts | 1-130 | 标注 @deprecated 但未删除，可能被引用 |
 | 15 | 速率限制仅覆盖登录 | src/app/api/auth/login/route.ts | 27-28 | 注册/密码重置等端点无保护 |
 | 16 | 速率限制内存 Map | src/lib/rate-limit.ts | 23 | 单机内存，多实例部署无效 |

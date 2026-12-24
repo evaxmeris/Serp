@@ -1,3 +1,4 @@
+import { currentAdsViewer } from '@/lib/ads/bid-market';
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { getUserFromRequest } from '@/lib/auth-unified';
@@ -28,35 +29,61 @@ export const GET = withValidation(
       const session = await getUserFromRequest(request);
       if (!session) return errorResponse('未认证，请先登录', 'UNAUTHORIZED', 401);
       const ok = await hasPermission(session.id, 'ads:view');
-      if (!ok) return forbiddenResponse();
+      if (!ok || !await currentAdsViewer(prisma, session.id)) return forbiddenResponse();
 
       // 1. 报告存在性 + 最新决策（批内最新版本，E8 重跑多版本共存取最新）
-      const report = await prisma.adReport.findUnique({
-        where: { id: params.id },
-        select: { id: true, reportType: true, uploadBatchId: true, adAccountId: true },
+      const adAccount = {platformCode:'amazon',isActive:true,deletedAt:null,marketplace:{isActive:true}};
+      // 按建议编号打开固定快照，原文仍只能按报告编号核对。
+      const pinned = request.nextUrl.searchParams.get('by') === 'recommendation';
+      if (pinned && request.nextUrl.searchParams.has('rawRow')) return errorResponse('请使用原始报告编号', 'VALIDATION_ERROR', 400);
+      const snapshot = pinned ? await prisma.adRecommendation.findFirst({
+        where: {id:params.id, adAccount}, select:{adReportId:true,adAccountId:true}
+      }) : null;
+      if (pinned && !snapshot) return notFoundResponse('分析记录');
+      const report = await prisma.adReport.findFirst({
+        where: { source:'MANUAL_UPLOAD', id: snapshot?.adReportId ?? params.id, adAccountId:snapshot?.adAccountId, adAccount },
+        select: { id: true, reportType: true, uploadBatchId: true, adAccountId: true, adAccount: { select: { updatedAt: true } } },
       });
       if (!report) return notFoundResponse('报告');
 
+      const rawRowParam = request.nextUrl.searchParams.get('rawRow');
+      if (rawRowParam !== null && (!/^(0|[1-9][0-9]*)$/.test(rawRowParam) || !Number.isSafeInteger(Number(rawRowParam))))
+        return errorResponse('rawRow 参数非法', 'VALIDATION_ERROR', 400);
+      // 双报告分析只在主报告上生成建议，否定行按明确的搜索词报告和行号关联。
+      const paired = rawRowParam !== null && report.reportType === 'SEARCH_TERM' ? {
+        keywords: { some: { reportId: report.id, rawRowIndex: Number(rawRowParam),
+          source: 'NEGATE', adAccountId: report.adAccountId } },
+        report: { source:'MANUAL_UPLOAD', reportType: 'TARGETING', adAccountId: report.adAccountId },
+      } : null;
+      const origin = { ...(pinned ? {id:params.id} : {}), OR: [{adReportId: report.id}, ...(paired ? [paired] : [])] };
       const recommendation = await prisma.adRecommendation.findFirst({
-        where: { adReportId: params.id },
-        orderBy: { createdAt: 'desc' },
+        where: origin,
+        orderBy: [{ createdAt: 'desc' },{ id: 'desc' }],
       });
-      if (!recommendation) {
+      if (!recommendation || recommendation.adAccountId !== report.adAccountId) {
         return errorResponse('该报告尚未分析或分析失败', 'NOT_FOUND', 404);
       }
 
+      const stillAllowed = async () => await currentAdsViewer(prisma,session.id) &&
+        await prisma.adRecommendation.findFirst({
+          where:{id:recommendation.id,adAccountId:report.adAccountId,
+            adAccount:{...adAccount,updatedAt:report.adAccount.updatedAt},
+            ...origin,adReportId:recommendation.adReportId,report:{source:'MANUAL_UPLOAD',adAccountId:report.adAccountId}},
+          select:{id:true}
+        });
+
       // 2. result 快照原样读取（Json 单一事实源）
       const r = (recommendation.result ?? {}) as Record<string, unknown>;
-      const degraded = r.degraded === true;
+      const degraded = r.degraded === true || (recommendation.params as {degraded?:boolean}|null)?.degraded === true;
 
       // 3. closeMatrix/negateList 从 AdKeyword 决策行读（source 分区）
       const [closeRows, negateRows] = await Promise.all([
         prisma.adKeyword.findMany({
-          where: { recommendationId: recommendation.id, source: 'CLOSE_MATRIX' },
+          where: { adAccountId: report.adAccountId, recommendationId: recommendation.id, source: 'CLOSE_MATRIX' },
           orderBy: [{ rawRowIndex: 'asc' }],
         }),
         prisma.adKeyword.findMany({
-          where: { recommendationId: recommendation.id, source: 'NEGATE' },
+          where: { adAccountId: report.adAccountId, recommendationId: recommendation.id, source: 'NEGATE' },
           orderBy: [{ rawRowIndex: 'asc' }],
         }),
       ]);
@@ -67,7 +94,7 @@ export const GET = withValidation(
 
       // 4. 批内报告引用（FE 设计 §13 O-1：原始行下钻定位）
       const batchReports = await prisma.adReport.findMany({
-        where: { uploadBatchId: report.uploadBatchId, adAccountId: report.adAccountId },
+        where: { source:'MANUAL_UPLOAD', uploadBatchId: report.uploadBatchId, adAccountId: report.adAccountId },
         select: { id: true, reportType: true },
       });
       const reports = {
@@ -82,33 +109,26 @@ export const GET = withValidation(
         ? { mode: 'batch' as const, reportId: pairedId }
         : { mode: 'none' as const, reportId: null as string | null };
 
-      // 5b. rawRow 下钻（AC-10/R5）：?rawRow=N → 返回该原始报告行
-      const rawRowParam = request.nextUrl?.searchParams?.get('rawRow');
-      if (rawRowParam !== null && rawRowParam !== undefined && rawRowParam !== '') {
+      if (rawRowParam !== null) {
         const idx = Number(rawRowParam);
-        if (!Number.isInteger(idx) || idx < 0) {
-          return errorResponse('rawRow 参数非法', 'VALIDATION_ERROR', 400);
-        }
-        // 优先取批内对应报告（当前报告或互补报告）
+        // 严格按请求报告定位原始行
         const targetReport = await prisma.adReport.findFirst({
           where: {
-            uploadBatchId: report.uploadBatchId,
+            source:'MANUAL_UPLOAD', uploadBatchId: report.uploadBatchId,
             adAccountId: report.adAccountId,
-            OR: [
-              { id: params.id },
-              ...(reports.search ? [{ id: reports.search }] : []),
-              ...(reports.targeting ? [{ id: reports.targeting }] : []),
-            ],
+            id: params.id,
           },
           select: { id: true, reportType: true, rawRows: true },
         });
         if (!targetReport) return notFoundResponse('原始报告');
-        const rows = (targetReport.rawRows ?? []) as unknown[];
+        const rows = Array.isArray(targetReport.rawRows) ? targetReport.rawRows : [];
         if (idx >= rows.length) return errorResponse('行号超出范围', 'VALIDATION_ERROR', 400);
+        if (!await stillAllowed()) return forbiddenResponse();
         return successResponse({ reportId: targetReport.id, reportType: targetReport.reportType, rowIndex: idx, row: rows[idx] });
       }
 
       // 6. 顶层键组装（§17-4；closeMatrix/negateList 为数组形态，与 types/ads.ts 契约一致）
+      if (!await stillAllowed()) return forbiddenResponse();
       return successResponse({
         recommendation: {
           id: recommendation.id,

@@ -13,6 +13,8 @@
  * 多站点：全部以 (platformCode, marketplaceId, sku) 定位，不同 marketplaceId 互不覆盖。
  */
 
+import {syncDiagnostic} from './sync-diagnostic'
+import {createHash} from 'node:crypto'
 import { prisma } from '@/lib/prisma';
 import { decryptCredentials } from '@/lib/crypto-utils';
 import { platformRegistry } from './registry';
@@ -74,6 +76,8 @@ function lockKey(platformCode: string, marketplaceId: string, resource: string):
 // ============================================
 
 interface ResolvedSyncTarget {
+  version: Date | null;
+  sealed: boolean;
   config: PlatformConfig;
   /** platform_sync_configs 行 id（无配置行时为 null，例如夹具模式/纯参数触发） */
   configRowId: string | null;
@@ -114,6 +118,8 @@ export async function resolveSyncTarget(
     '';
 
   return {
+    version: configRow?.updatedAt ?? null,
+    sealed: typeof configRow?.credentials === 'string',
     configRowId: configRow?.id ?? null,
     marketplaceId: effectiveMarketplaceId,
     config: {
@@ -151,7 +157,7 @@ async function openSyncLog(
       },
     });
   } catch (error) {
-    console.error('[Snapshot Sync] 创建同步日志失败:', error);
+    console.error('[Snapshot Sync] 创建同步日志失败:', syncDiagnostic(platformCode,error));
     return null;
   }
 }
@@ -182,7 +188,7 @@ async function closeSyncLog(
       },
     });
   } catch (error) {
-    console.error('[Snapshot Sync] 更新同步日志失败:', error);
+    console.error('[Snapshot Sync] 更新同步日志失败');
   }
 }
 
@@ -190,14 +196,49 @@ async function closeSyncLog(
 // 落库
 // ============================================
 
+// FBA 请求在事务外执行，写入时用配置版本争用唯一提交权。旧镜像没有归属时不接管。
+async function fbaBinding(target:ResolvedSyncTarget){
+  const seller=target.config.credentials.sellerId
+  const site=target.marketplaceId
+  if(!target.configRowId||!target.version||!target.sealed||!target.config.enabled||!site||
+    target.config.credentials.marketplaceId!==site||typeof seller!=='string'||!seller.trim()||
+    seller!==seller.trim()||seller===site)throw Error('FBA 需要已核对的站点、卖家和加密配置')
+  const where={platformType:'AMAZON' as const,accountId:site,isActive:true,isTest:false}
+  const accounts=await prisma.platformAccount.findMany({where,take:2,select:{id:true,shopId:true,updatedAt:true}})
+  if(accounts.length!==1||accounts[0].shopId!==seller)throw Error('FBA 店铺归属缺失或不唯一')
+  const ownerKey=createHash('sha256').update(JSON.stringify([site,accounts[0].id,seller])).digest('hex')
+  return {where,site,seller,ownerKey,account:accounts[0],version:target.version,configId:target.configRowId}
+}
+
 async function upsertInventorySnapshots(
   rows: UnifiedInventorySnapshot[],
   pruneStale: boolean,
+  binding?:Awaited<ReturnType<typeof fbaBinding>>,
 ): Promise<{ synced: number; pruned: number }> {
   const now = new Date();
   let pruned = 0;
 
   await prisma.$transaction(async tx => {
+    if(binding){
+      const {where,site,seller,account,version,configId}=binding
+      if(rows.some(r=>r.platformCode!=='amazon'||r.marketplaceId!==site))throw Error('FBA 快照站点不匹配')
+      const lock=await tx.platformSyncConfig.updateMany({where:{id:configId,platformCode:'amazon',marketplaceId:site,
+        enabled:true,isSyncing:true,updatedAt:version},data:{lastSyncStatus:'success'}})
+      if(lock.count!==1)throw Error('FBA 同步期间配置变化或被占用')
+      // 快照与清理提交前，等待并校验可能正在进行的店铺换绑。
+      const owner=await tx.$queryRaw<{id:string}[]>`SELECT id FROM platform_accounts
+        WHERE id=${account.id} AND "updatedAt"=${account.updatedAt} AND "shopId"=${seller}
+          AND "isActive" AND NOT "isTest" FOR SHARE`
+      if(owner.length!==1)throw Error('FBA 同步期间店铺版本变化')
+      const active=await tx.platformAccount.findMany({where,select:{id:true,shopId:true,updatedAt:true},take:2})
+      if(active.length!==1||active[0].id!==account.id||active[0].shopId!==seller||
+         +active[0].updatedAt!==+account.updatedAt)throw Error('FBA 同步期间店铺变化')
+      const prior=await tx.platformInventorySnapshot.findMany({where:{platformCode:'amazon',marketplaceId:site},select:{fcDetail:true}})
+      for(const row of prior){
+        const meta=row.fcDetail as {platformAccountId?:string;ownerKey?:string}|null
+        if(meta?.platformAccountId!==account.id||meta.ownerKey!==binding.ownerKey)throw Error('已有 FBA 镜像归属待核验，禁止覆盖或清理')
+      }
+    }
     for (const r of rows) {
       const data = {
         fnsku: r.fnsku ?? null,
@@ -205,7 +246,7 @@ async function upsertInventorySnapshots(
         availableQty: r.availableQty ?? 0,
         inboundQty: r.inboundQty ?? 0,
         reservedQty: r.reservedQty ?? 0,
-        fcDetail: (r.fcDetail ?? null) as any,
+        fcDetail: binding?{...r.fcDetail,platformAccountId:binding.account.id,ownerKey:binding.ownerKey}:(r.fcDetail ?? null) as any,
         platformUpdatedAt: r.platformUpdatedAt ?? null,
         syncedAt: now,
       };
@@ -245,7 +286,7 @@ async function upsertInventorySnapshots(
         pruned += res.count;
       }
     }
-  });
+  },binding?{isolationLevel:'Serializable'}:undefined);
 
   return { synced: rows.length, pruned };
 }
@@ -380,7 +421,7 @@ export async function executeSnapshotSync(
   } catch (error) {
     return {
       ...base,
-      errors: [`解析同步配置失败：${error instanceof Error ? error.message : String(error)}`],
+      errors: [`解析同步配置失败：${syncDiagnostic(platformCode,error)}`],
       durationMs: Date.now() - started,
     };
   }
@@ -397,26 +438,30 @@ export async function executeSnapshotSync(
   inFlight.add(key);
 
   // DB 原子标志（跨进程/跨路由也生效）：只有抢到 isSyncing=false → true 的那个进程继续
+  const guarded=platformCode==='amazon'&&resource==='fbaInventory'
   let claimedConfigId: string | null = null;
   if (target.configRowId) {
-    const claimed = await prisma.platformSyncConfig.updateMany({
-      where: { id: target.configRowId, isSyncing: false },
-      data: { isSyncing: true },
-    });
-    if (claimed.count === 0) {
+    const claimed = await prisma.platformSyncConfig.updateManyAndReturn({
+      where: { id: target.configRowId, isSyncing: false,
+        ...(guarded?{enabled:true,updatedAt:target.version!}:{}) },
+      data: { isSyncing: true },select:{updatedAt:true}
+    }).catch(()=>null)
+    if (!claimed?.length) {
       inFlight.delete(key);
       return {
         ...base,
-        errors: [`${key} 正在同步中（平台配置行被其他进程锁定），跳过本次`],
+        errors: [`${key} 同步配置已变化、停用或无法取得锁，跳过本次`],
         durationMs: Date.now() - started,
       };
     }
+    if(guarded)target.version=claimed[0].updatedAt
     claimedConfigId = target.configRowId;
   }
 
   const log = await openSyncLog(platformCode, target.marketplaceId, resource, triggerType);
 
   try {
+    const binding=guarded?await fbaBinding(target):undefined
     let rows: UnifiedInventorySnapshot[] | UnifiedListingSnapshot[];
     if (resource === 'fbaInventory') {
       rows = await adapter.fetchInventorySnapshots!(target.config);
@@ -426,7 +471,7 @@ export async function executeSnapshotSync(
 
     const persisted =
       resource === 'fbaInventory'
-        ? await upsertInventorySnapshots(rows as UnifiedInventorySnapshot[], pruneStale)
+        ? await upsertInventorySnapshots(rows as UnifiedInventorySnapshot[], pruneStale,binding)
         : await upsertListingSnapshots(rows as UnifiedListingSnapshot[], pruneStale);
 
     const durationMs = Date.now() - started;
@@ -450,7 +495,7 @@ export async function executeSnapshotSync(
     });
 
     // 顺手更新配置行的状态（不动 lastSyncAt：那是订单同步的增量水位线，混用会漏单）
-    if (target.configRowId) {
+    if (target.configRowId && !guarded) {
       await prisma.platformSyncConfig
         .update({ where: { id: target.configRowId }, data: { lastSyncStatus: 'success' } })
         .catch(() => undefined);
@@ -461,7 +506,7 @@ export async function executeSnapshotSync(
     );
     return result;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = syncDiagnostic(platformCode,error);
     const durationMs = Date.now() - started;
     console.error(`[Snapshot Sync] ${key} 失败：${message}`);
 
@@ -473,7 +518,7 @@ export async function executeSnapshotSync(
       errorMessage: message,
       durationMs,
     });
-    if (target.configRowId) {
+    if (target.configRowId && !guarded) {
       await prisma.platformSyncConfig
         .update({ where: { id: target.configRowId }, data: { lastSyncStatus: 'failed' } })
         .catch(() => undefined);

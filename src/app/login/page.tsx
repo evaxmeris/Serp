@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
 import { LogIn, Eye, EyeOff } from 'lucide-react';
+import { confirmBrowserLogout } from '@/lib/logout-client';
 import Link from 'next/link';
 
 // 前端表单验证
@@ -26,6 +27,17 @@ const validateForm = (email: string, password: string): string | null => {
 
 export default function LoginPage() {
   const router = useRouter();
+  const [logoutState, setLogoutState] = useState<'none'|'failed'|'retrying'|'done'>('none');
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('logout') === 'unconfirmed') setLogoutState('failed');
+  }, []);
+  async function retryLogout() {
+    setLogoutState('retrying');
+    if (await confirmBrowserLogout()) {
+      window.history.replaceState(window.history.state, '', '/login');
+      setLogoutState('done');
+    } else setLogoutState('failed');
+  }
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
@@ -59,6 +71,7 @@ export default function LoginPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (logoutState === 'retrying') return;
     setLoading(true);
     setError('');
 
@@ -123,6 +136,15 @@ export default function LoginPage() {
         </CardHeader>
         
         <CardContent className="pt-4">
+          {logoutState === 'done' && <p role="status">已确认此浏览器退出登录。</p>}
+          {(logoutState === 'failed' || logoutState === 'retrying') && (
+            <div role="alert" className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+              上次退出未获确认，原登录可能仍有效。请在离开共享设备前重试。
+              <button type="button" className="ml-2 underline" disabled={logoutState === 'retrying' || loading} onClick={retryLogout}>
+                {logoutState === 'retrying' ? '正在退出…' : '重新退出'}
+              </button>
+            </div>
+          )}
           <form onSubmit={handleSubmit} className="space-y-5">
             {error && (
               <div className="p-3 text-sm text-red-600 bg-red-50 border border-red-200 rounded-lg">
@@ -208,7 +230,7 @@ export default function LoginPage() {
             <Button
               type="submit"
               className="w-full h-11 text-base font-semibold bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 shadow-md hover:shadow-lg transition-all"
-              disabled={loading}
+              disabled={loading || logoutState === 'retrying'}
             >
               {loading ? '登录中...' : '登录'}
             </Button>

@@ -1,7 +1,9 @@
+import {roleSnapshot,auditRoleChange} from '@/lib/user-role-audit';
+import type { Prisma } from '@prisma/client';
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { getUserFromRequest } from '@/lib/auth-unified';
-import { hasPermission } from '@/lib/permissions';
+import { hasPermission, invalidateUserPermissionsCache } from '@/lib/permissions';
 import bcrypt from 'bcryptjs';
 import { validateOrReturn } from '@/lib/api-validation';
 import { z } from 'zod';
@@ -10,7 +12,7 @@ import { successResponse, errorResponse, forbiddenResponse, notFoundResponse } f
 /**
  * 写入审计日志（项目统一模式）
  */
-async function writeAuditLog(params: {
+async function writeAuditLog(tx: Prisma.TransactionClient, params: {
   action: string;
   entityType: string;
   entityId: string;
@@ -18,7 +20,7 @@ async function writeAuditLog(params: {
   details?: Record<string, unknown>;
 }) {
   const { userId, ...rest } = params;
-  await prisma.auditLog.create({
+  await tx.auditLog.create({
     data: {
       ...rest,
       ...(userId ? { userId } : {}),
@@ -57,6 +59,10 @@ export async function PUT(
     }), body);
     if (!v.success) return v.response;
     const { email, name, password, role, isApproved, isActive, disabledReason } = v.data;
+
+    if (role !== undefined && !await hasPermission(currentUser.id, 'user:assign-role')) {
+      return forbiddenResponse('缺少分配用户角色权限');
+    }
 
     // 检查用户是否存在
     const existingUser = await prisma.user.findUnique({
@@ -127,60 +133,66 @@ export async function PUT(
       }
     }
 
-    // 更新主角色（UserRole）
-    if (role !== undefined) {
-      const roleRecord = await prisma.role.findUnique({ where: { name: role } });
-      if (roleRecord) {
-        // 先取消所有主角色标记
-        await prisma.userRole.updateMany({
-          where: { userId: id, isPrimary: true },
-          data: { isPrimary: false },
-        });
-        // 创建或更新主角色
-        await prisma.userRole.upsert({
-          where: { userId_roleId: { userId: id, roleId: roleRecord.id } },
-          create: { userId: id, roleId: roleRecord.id, isPrimary: true },
-          update: { isPrimary: true },
-        });
-      }
-    }
-
     // 如果提供了新密码，加密后更新
     if (password && password.trim()) {
       updateData.passwordHash = await bcrypt.hash(password, 10);
     }
 
-    const updatedUser = await prisma.user.update({
-      where: { id },
-      data: updateData,
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        isApproved: true,
-        isActive: true,
-        disabledAt: true,
-        disabledReason: true,
-        avatar: true,
-        createdAt: true,
-        updatedAt: true,
-      },
-    });
+    const updatedUser = await prisma.$transaction(async (tx) => {
+      // 更新主角色（UserRole）
+      if (role !== undefined) {
+        const roleRecord = await tx.role.findUnique({ where: { name: role } });
+        if (roleRecord) {
+          const before = await roleSnapshot(tx, id);
+          // 先取消所有主角色标记
+          await tx.userRole.updateMany({
+            where: { userId: id, isPrimary: true },
+            data: { isPrimary: false },
+          });
+          // 创建或更新主角色
+          await tx.userRole.upsert({
+            where: { userId_roleId: { userId: id, roleId: roleRecord.id } },
+            create: { userId: id, roleId: roleRecord.id, isPrimary: true },
+            update: { isPrimary: true },
+          });
+          await auditRoleChange(tx, currentUser.id, id, before);
+        }
+      }
 
-    // 审计日志（仅停用/启用动作）
-    if (isToggle) {
-      await writeAuditLog({
-        action: isActive ? 'USER_ENABLED' : 'USER_DISABLED',
-        entityType: 'User',
-        entityId: id,
-        userId: currentUser.id,
-        details: {
-          targetEmail: existingUser.email,
-          reason: isActive ? null : (disabledReason || null),
+      const updatedUser = await tx.user.update({
+        where: { id, updatedAt: existingUser.updatedAt },
+        data: updateData,
+        select: {
+          id: true,
+          email: true,
+          name: true,
+          isApproved: true,
+          isActive: true,
+          disabledAt: true,
+          disabledReason: true,
+          avatar: true,
+          createdAt: true,
+          updatedAt: true,
         },
       });
-    }
 
+      // 审计日志（仅停用/启用动作）
+      if (isToggle) {
+        await writeAuditLog(tx, {
+          action: isActive ? 'USER_ENABLED' : 'USER_DISABLED',
+          entityType: 'User',
+          entityId: id,
+          userId: currentUser.id,
+          details: {
+            targetEmail: existingUser.email,
+            reason: isActive ? null : (disabledReason || null),
+          },
+        });
+      }
+      return updatedUser;
+    });
+
+    if (role !== undefined || isToggle) invalidateUserPermissionsCache(id);
     const message = isToggle
       ? (isActive ? '用户已启用' : '用户已停用')
       : '用户更新成功';
@@ -225,18 +237,21 @@ export async function DELETE(
       return notFoundResponse('用户');
     }
 
-    await prisma.user.delete({
-      where: { id },
+    await prisma.$transaction(async (tx) => {
+      await tx.user.delete({
+        where: { id, updatedAt: existingUser.updatedAt },
+      });
+
+      await writeAuditLog(tx, {
+        action: 'USER_DELETED',
+        entityType: 'User',
+        entityId: id,
+        userId: currentUser.id,
+        details: { targetEmail: existingUser.email },
+      });
     });
 
-    await writeAuditLog({
-      action: 'USER_DELETED',
-      entityType: 'User',
-      entityId: id,
-      userId: currentUser.id,
-      details: { targetEmail: existingUser.email },
-    });
-
+    invalidateUserPermissionsCache(id);
     return successResponse({ success: true }, '用户已删除');
   } catch (error) {
     console.error('Error deleting user:', error);

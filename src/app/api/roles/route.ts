@@ -53,7 +53,7 @@ export async function GET(request: NextRequest) {
             },
           },
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' },{id:'asc'}],
         skip,
         take: limit,
       }),

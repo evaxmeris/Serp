@@ -12,6 +12,7 @@
  *   另外对超过 STALE_LOCK_MIN 分钟还挂着 isRunning 的行做兜底释放。
  */
 
+import {syncDiagnostic} from './sync-diagnostic'
 import { CronExpressionParser } from 'cron-parser';
 import { prisma } from '@/lib/prisma';
 import { executeResourceSync, parseSyncResource } from './resource-sync';
@@ -64,10 +65,12 @@ export function computeNextRunAt(
 }
 
 /** 回收崩溃遗留的执行锁 */
-async function releaseStaleLocks(): Promise<number> {
+const usOrders={platformCode:'amazon',marketplaceId:'ATVPDKIKX0DER',resource:'orders'} as const
+async function releaseStaleLocks(usOnly:boolean): Promise<number> {
   const threshold = new Date(Date.now() - STALE_LOCK_MIN * 60_000);
   const res = await prisma.syncJob.updateMany({
     where: {
+      ...(usOnly?usOrders:{}),
       isRunning: true,
       OR: [{ lastRunAt: null }, { lastRunAt: { lt: threshold } }],
     },
@@ -82,8 +85,8 @@ async function releaseStaleLocks(): Promise<number> {
  * 只自动补 orders：快照资源（fbaInventory / listings）会额外消耗 SP-API 配额，
  * 由业务按需建行，避免上线时把亚马逊限流打满。
  */
-export async function ensureSyncJobsFromConfigs(): Promise<number> {
-  const configs = await prisma.platformSyncConfig.findMany({ where: { enabled: true } });
+export async function ensureSyncJobsFromConfigs(usOnly=false): Promise<number> {
+  const configs = await prisma.platformSyncConfig.findMany({ where: { enabled: true, ...(usOnly?{platformCode:usOrders.platformCode,marketplaceId:usOrders.marketplaceId}:{}) } });
   let created = 0;
 
   for (const c of configs) {
@@ -99,7 +102,8 @@ export async function ensureSyncJobsFromConfigs(): Promise<number> {
     if (existing) continue;
 
     const intervalMin = c.syncIntervalMin > 0 ? c.syncIntervalMin : 120;
-    await prisma.syncJob.create({
+    const inserted=await prisma.syncJob.createMany({
+      skipDuplicates:true,
       data: {
         platformCode: c.platformCode,
         marketplaceId: c.marketplaceId || '',
@@ -109,7 +113,7 @@ export async function ensureSyncJobsFromConfigs(): Promise<number> {
         nextRunAt: new Date(Date.now() + intervalMin * 60_000),
       },
     });
-    created++;
+    created+=inserted.count;
   }
 
   return created;
@@ -120,14 +124,15 @@ export async function ensureSyncJobsFromConfigs(): Promise<number> {
  *
  * @param limit 单轮最多领取的任务数（防止一次 tick 打太久）
  */
-export async function runDueSyncJobs(limit = 5): Promise<SyncTickResult> {
+export async function runDueSyncJobs(limit = 5, usOnly=false): Promise<SyncTickResult> {
   const skipped: string[] = [];
-  await releaseStaleLocks();
-  await ensureSyncJobsFromConfigs();
+  await releaseStaleLocks(usOnly);
+  await ensureSyncJobsFromConfigs(usOnly);
 
   const now = new Date();
   const due = await prisma.syncJob.findMany({
     where: {
+      ...(usOnly?usOrders:{}),
       enabled: true,
       isRunning: false,
       OR: [{ nextRunAt: null }, { nextRunAt: { lte: now } }],
@@ -154,7 +159,7 @@ export async function runDueSyncJobs(limit = 5): Promise<SyncTickResult> {
     // 原子领取：isRunning 必须是 false，且 nextRunAt 仍是刚才读到的「已到期」状态
     const claimed = await prisma.syncJob.updateMany({
       where: {
-        id: job.id,
+        id: job.id, enabled:true, updatedAt:job.updatedAt,
         isRunning: false,
         OR: [{ nextRunAt: null }, { nextRunAt: { lte: now } }],
       },
@@ -182,8 +187,8 @@ export async function runDueSyncJobs(limit = 5): Promise<SyncTickResult> {
       const errors = (result as any).errors as string[] | undefined;
       const errorText = errors && errors.length > 0 ? errors.join('\n') : null;
 
-      await prisma.syncJob.update({
-        where: { id: job.id },
+      await prisma.syncJob.updateMany({
+        where: { id: job.id,isRunning:true,lastRunAt:now },
         data: {
           isRunning: false,
           lastStatus: result.status,
@@ -204,10 +209,10 @@ export async function runDueSyncJobs(limit = 5): Promise<SyncTickResult> {
       });
     } catch (error) {
       // executeResourceSync 理论上不抛；留兜底，确保 isRunning 一定被释放
-      const message = error instanceof Error ? error.message : String(error);
+      const message = syncDiagnostic(job.platformCode,error);
       await prisma.syncJob
-        .update({
-          where: { id: job.id },
+        .updateMany({
+          where: { id: job.id,isRunning:true,lastRunAt:now },
           data: { isRunning: false, lastStatus: 'failed', lastError: message },
         })
         .catch(() => undefined);

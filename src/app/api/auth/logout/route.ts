@@ -81,11 +81,15 @@ export async function POST(request: Request) {
     });
 
     return response;
-  } catch (error) {
-    console.error('Logout error:', error);
-    return NextResponse.json(
+  } catch {
+    console.error('Logout request failed');
+    const response = NextResponse.json(
       { error: '登出失败' },
-      { status: 500 }
+      { status: 500, headers: { 'Cache-Control': 'no-store' } }
     );
+    response.cookies.set('auth-token', '', {
+      httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'strict', maxAge: 0, path: '/',
+    });
+    return response;
   }
 }

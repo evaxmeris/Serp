@@ -13,7 +13,7 @@
  * - 配置权限
  */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -64,6 +64,29 @@ import { useToast, ToastContainer } from '@/components/ui/toast';
 import { useConfirm } from '@/components/ui/confirmation-dialog';
 import PermissionTree, { Permission } from '@/components/permission-tree/PermissionTree';
 
+import {requirements,scopedCapabilities} from '@/lib/ads/role-capabilities'
+
+function AdsAccessPreview({permissions,selected,active}:{permissions:Permission[];selected:string[];active:boolean}){
+  const ids=new Set(selected)
+  const current=permissions.filter(p=>ids.has(p.id)&&p.isActive!==false)
+  const codes=new Set(current.map(p=>p.code??p.name))
+  const accounts=current.filter(p=>(p.code??p.name).startsWith('ads:account:'))
+  if(!accounts.length&&!codes.has('ads:view'))return null
+  const labels:Record<string,string>={'ads:view':'广告查看','order:list':'订单列表','inventory:list':'库存列表','finance:report':'财务报表'}
+  const titles={scoped:'单日归档',orders:'订单',stock:'库存',finance:'订单利润',compareStock:'利润与库存联查'}
+  const caps=scopedCapabilities([codes])
+  return <section aria-label="广告权限预览" className="mb-3 space-y-2 rounded border p-3 text-sm">
+    <strong>广告权限预览</strong>
+    {!active?<p>角色已停用，权限暂不生效。</p>:!accounts.length?
+      <p>未选择有效广告账户范围，暂不能通过该角色查看单日归档。</p>:<>
+      <p>所选范围 · {accounts.map(p=>p.displayName).join('、')}</p>
+      <ul>{(Object.keys(titles) as (keyof typeof titles)[]).map(key=>
+        <li key={key}>{titles[key]} · {caps[key]?'权限齐全':'缺少'+requirements[key].filter(c=>!codes.has(c)).map(c=>labels[c]).join('、')}</li>)}</ul>
+      <p className="text-muted-foreground">仅核对此角色的勾选项。实际数据还需核对店铺绑定和归档状态，按岗位需要授权即可。</p>
+    </>}
+  </section>
+}
+
 // 类型定义
 type Role = {
   id: string;
@@ -90,6 +113,7 @@ export default function RolesPage() {
   const [openDialog, setOpenDialog] = useState(false);
   const [openPermissionDialog, setOpenPermissionDialog] = useState(false);
   const [editingRole, setEditingRole] = useState<Role | null>(null);
+  const [permissionSnapshot,setPermissionSnapshot]=useState<string[]>([])
   const [selectedPermissionIds, setSelectedPermissionIds] = useState<string[]>([]);
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -108,31 +132,36 @@ export default function RolesPage() {
   // 加载角色列表
   const loadRoles = async () => {
     try {
-      const res = await fetch('/api/roles');
-      const data = await res.json();
-      setRoles(data.data?.items ?? data.data ?? []);
+      const rows: Role[]=[]
+      let total:number|undefined
+      for(let page=1;;page++){
+        const res=await fetch('/api/roles?page='+page+'&limit=100',{cache:'no-store'})
+        const {data}=await res.json()
+        const count=data?.pagination?.total
+        if(!res.ok||!Array.isArray(data?.items)||!Number.isSafeInteger(count)||count<0||
+          (total!==undefined&&total!==count)||data.pagination.page!==page)throw Error()
+        total=count
+        rows.push(...data.items)
+        if(rows.length===count)break
+        if(!data.items.length||rows.length>count)throw Error()
+      }
+      if(new Set(rows.map(r=>r.id)).size!==rows.length)throw Error()
+      setRoles(rows)
     } catch (error) {
-      console.error('加载角色失败:', error);
+      toast.error('角色列表加载失败或已变化，请刷新后重试');
     } finally {
       setLoading(false);
     }
   };
 
-  // 加载权限列表
-  const loadPermissions = async () => {
-    try {
-      const res = await fetch('/api/permissions');
-      const data = await res.json();
-      setPermissions(data.data?.items ?? data.data ?? []);
-    } catch (error) {
-      console.error('加载权限失败:', error);
-    }
-  };
-
-  useEffect(() => {
-    loadRoles();
-    loadPermissions();
-  }, []);
+  const permissionRequest=useRef(0)
+  const [permissionState,setPermissionState]=useState<'loading'|'failed'|'ready'|'saving'|'stale'>('loading')
+  const closePermissions=()=>{
+    if(permissionState==='saving')return
+    permissionRequest.current++
+    setOpenPermissionDialog(false)
+  }
+  useEffect(()=>{void loadRoles()},[])
 
   // 打开创建对话框
   const handleCreate = () => {
@@ -160,16 +189,31 @@ export default function RolesPage() {
 
   // 打开权限配置对话框
   const handleConfigurePermissions = async (role: Role) => {
-    setEditingRole(role);
+    const request=++permissionRequest.current
+    setEditingRole(role)
+    setPermissionState('loading')
+    setOpenPermissionDialog(true)
     try {
-      const res = await fetch(`/api/roles/${role.id}/permissions`);
-      const data = await res.json();
-      // API 返回格式：{ data: [{id, name, displayName, ...}], ... }
-      const permissions = data.data?.items ?? data.data ?? [];
-      setSelectedPermissionIds(permissions.map((p: any) => p.id));
-      setOpenPermissionDialog(true);
-    } catch (error) {
-      console.error('加载角色权限失败:', error);
+      const [catalogue,items]=await Promise.all(['/api/permissions',`/api/roles/${role.id}/permissions`].map(async url=>{
+        const res=await fetch(url,{cache:'no-store'})
+        const data=await res.json()
+        const rows=data.data?.items??data.data
+        if(!res.ok||!Array.isArray(rows)||rows.some(p=>!p?.id||typeof p.id!=='string')||
+          new Set(rows.map(p=>p.id)).size!==rows.length)throw Error()
+        return rows as Permission[]
+      }))
+      if(request!==permissionRequest.current)return
+      const available=new Set(catalogue.map(p=>p.id))
+      if(!catalogue.length||catalogue.some(p=>!p.name||!p.displayName||!p.module)||items.some(p=>!available.has(p.id)))throw Error()
+      const ids=items.map(p=>p.id)
+      const assigned=new Set(ids)
+      setPermissions(catalogue.filter(p=>p.isActive!==false||assigned.has(p.id)).map(p=>
+        p.isActive===false?{...p,displayName:p.displayName+'（已停用）'}:p))
+      setPermissionSnapshot(ids)
+      setSelectedPermissionIds(ids)
+      setPermissionState('ready')
+    } catch {
+      if(request===permissionRequest.current)setPermissionState('failed')
     }
   };
 
@@ -240,7 +284,8 @@ export default function RolesPage() {
 
   // 保存权限配置
   const handleSavePermissions = async () => {
-    if (!editingRole) return;
+    if (!editingRole||permissionState!=='ready') return;
+    setPermissionState('saving')
 
     try {
       const res = await fetch(`/api/roles/${editingRole.id}/permissions`, {
@@ -248,20 +293,25 @@ export default function RolesPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           permissionIds: selectedPermissionIds,
+          expectedPermissionIds: permissionSnapshot,
         }),
       });
 
-      if (res.ok) {
+      if (res.ok&&!res.redirected) {
+        const rows=(await res.json()).data
+        const confirmed=new Set(Array.isArray(rows)?rows.map(p=>p?.id):[])
+        if(!confirmed.size||confirmed.size!==selectedPermissionIds.length||selectedPermissionIds.some(id=>!confirmed.has(id)))throw Error()
+        setPermissionState('ready')
         setOpenPermissionDialog(false);
         loadRoles();
       } else {
         const error = await res.json();
-        console.error('保存权限失败:', error);
-        toast.error('保存权限失败：' + (error.error || '未知错误'));
+        setPermissionState('stale')
+        toast.error('保存权限失败：' + (error.message || error.error || '未知错误'));
       }
     } catch (error) {
-      console.error('保存权限失败:', error);
-      toast.warning('保存权限失败，请重试');
+      setPermissionState('stale')
+      toast.warning('保存结果待确认，请重新读取权限。');
     }
   };
 
@@ -527,7 +577,7 @@ export default function RolesPage() {
                       </Badge>
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild onClick={(e) => e.stopPropagation()}>
-                          <Button variant="ghost" size="sm" className="h-8 w-8 p-0">
+                          <Button aria-label={role.displayName+'操作'} variant="ghost" size="sm" className="h-8 w-8 p-0">
                             <MoreVertical className="h-4 w-4" />
                           </Button>
                         </DropdownMenuTrigger>
@@ -720,7 +770,7 @@ export default function RolesPage() {
       </Dialog>
 
       {/* 权限配置对话框 */}
-      <Dialog open={openPermissionDialog} onOpenChange={setOpenPermissionDialog}>
+      <Dialog open={openPermissionDialog} onOpenChange={open=>{if(!open)closePermissions()}}>
         <DialogContent 
           className="max-w-4xl max-h-[90vh] overflow-y-auto md:max-h-[80vh]" 
           role="dialog" 
@@ -732,23 +782,32 @@ export default function RolesPage() {
               配置权限 - {editingRole?.displayName}
             </DialogTitle>
             <DialogDescription>
-              为该角色选择可访问的功能权限
+              广告账户范围须逐个勾选。请在同一角色中配置广告查看及所需订单、库存权限。
             </DialogDescription>
           </DialogHeader>
 
           <div className="py-4">
-            <PermissionTree
-              permissions={permissions}
-              selectedIds={selectedPermissionIds}
-              onChange={setSelectedPermissionIds}
-            />
+            {permissionState==='loading'?<p role="status">正在读取权限目录与当前角色…</p>
+              :permissionState==='failed'||permissionState==='stale'?<div role="alert">
+                {permissionState==='failed'?'权限目录或角色权限未完整加载，暂不能保存。':'请重新读取当前权限，核对后再修改。'}
+                <Button type="button" variant="outline" onClick={()=>editingRole&&handleConfigurePermissions(editingRole)}>重新读取权限</Button>
+              </div>:<>
+              <AdsAccessPreview permissions={permissions} selected={selectedPermissionIds} active={editingRole?.isActive===true}/>
+              <fieldset disabled={permissionState==='saving'}>
+                <PermissionTree permissions={permissions} selectedIds={selectedPermissionIds}
+                  onChange={ids=>{if(permissionState==='ready')setSelectedPermissionIds(ids)}}/>
+              </fieldset>
+              {permissions.filter(p=>(p.code??p.name).startsWith('ads:account:')&&
+                permissionSnapshot.includes(p.id)!==selectedPermissionIds.includes(p.id)).map(p=>
+                <p key={p.id} className="mt-2 font-medium">{selectedPermissionIds.includes(p.id)?'将新增账户范围':'将移除账户范围'} · {p.displayName}</p>)}
+            </>}
           </div>
 
           <DialogFooter className="flex-col sm:flex-row gap-2">
-            <Button variant="outline" onClick={() => setOpenPermissionDialog(false)} type="button">
+            <Button variant="outline" disabled={permissionState==='saving'} onClick={closePermissions} type="button">
               取消
             </Button>
-            <Button onClick={handleSavePermissions} type="submit">
+            <Button disabled={permissionState!=='ready'||!selectedPermissionIds.length} onClick={handleSavePermissions} type="button">
               保存权限配置
             </Button>
           </DialogFooter>

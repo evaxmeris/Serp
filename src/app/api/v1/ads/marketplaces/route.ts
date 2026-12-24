@@ -1,3 +1,4 @@
+import {currentAdsViewer, currentAdsAdmin} from '@/lib/ads/bid-market';
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { getUserFromRequest } from '@/lib/auth-unified';
@@ -21,7 +22,7 @@ export async function GET(request: NextRequest) {
   const user = await getUserFromRequest(request);
   if (!user) return errorResponse('未登录', 'UNAUTHORIZED', 401);
   const ok = await hasPermission(user.id, 'ads:view');
-  if (!ok) return errorResponse('权限不足', 'FORBIDDEN', 403);
+  if (!ok || !await currentAdsViewer(prisma,user.id)) return errorResponse('权限不足', 'FORBIDDEN', 403);
 
   const limit = z.coerce.number().int().positive().max(500).default(100).catch(100).parse(
     request.nextUrl.searchParams.get('limit'),
@@ -31,6 +32,7 @@ export async function GET(request: NextRequest) {
     take: limit,
     orderBy: { code: 'asc' },
   });
+  if (!await currentAdsViewer(prisma,user.id)) return errorResponse('权限不足', 'FORBIDDEN', 403);
   return successResponse(items);
 }
 
@@ -39,7 +41,7 @@ export async function POST(request: NextRequest) {
   const user = await getUserFromRequest(request);
   if (!user) return errorResponse('未登录', 'UNAUTHORIZED', 401);
   const ok = await hasPermission(user.id, 'ads:admin');
-  if (!ok) return errorResponse('权限不足', 'FORBIDDEN', 403);
+  if (!ok || !await currentAdsAdmin(prisma,user.id)) return errorResponse('权限不足', 'FORBIDDEN', 403);
 
   let body: unknown;
   try {

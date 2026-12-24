@@ -90,7 +90,7 @@ assert_grep "LOGIN-001: 返回用户角色正确" "$LOGIN_RESPONSE" '"role":"ADM
 
 # 提取信息
 ADMIN_USER_ID=$(echo "$LOGIN_RESPONSE" | grep -o '"id":"[^"]*"' | cut -d'"' -f4)
-JWT_SECRET=$(printenv NEXTAUTH_SECRET || echo "TradeERP_Dev_Secret_Key_2026")
+JWT_SECRET=$(printenv NEXTAUTH_SECRET || echo "REDACTED")
 ADMIN_TOKEN=$(node -e "
 const { SignJWT } = require('jose');
 const SECRET = new TextEncoder().encode('$JWT_SECRET');
@@ -204,7 +204,7 @@ assert "AUTH-001: 所有 API 正确返回 UNAUTHORIZED" "0" "$FAILED_UNAUTH"
 # 2.2 无效 token 测试 (AUTH-002)
 echo ""
 echo "🧪 AUTH-002: 无效 token 测试"
-RESPONSE_INVALID=$(curl -s "$BASE_URL/api/customers" -H "Authorization: Bearer invalid-token-string")
+RESPONSE_INVALID=$(curl -s "$BASE_URL/api/customers" -H "Authorization: Bearer invalid")
 assert_grep "AUTH-002: 无效 token 返回 UNAUTHORIZED" "$RESPONSE_INVALID" "UNAUTHORIZED"
 
 # 2.4 正确 token - Bearer 方式 (AUTH-004)

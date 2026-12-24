@@ -282,15 +282,15 @@ const NORM_COLUMNS: Array<{ keys: string[]; name: string }> = [
   { keys: ['匹配类型', 'match type', '匹配'], name: 'matchType' },
   { keys: ['花费', 'spend', '总成本', 'cost'], name: 'spend' },
   { keys: ['7天总销售额', 'attributedSales7d', '销售额', 'sales'], name: 'attributedSales7d' },
-  { keys: ['7天总订单数', 'attributedUnitsOrdered7d', '订单数', '购买量', 'purchases'], name: 'attributedUnitsOrdered7d' },
+  { keys: ['7天总订单数', 'attributedUnitsOrdered7d', '订单数', '购买量', 'purchases', '7 day total orders'], name: 'attributedUnitsOrdered7d' },
   { keys: ['点击量', 'clicks', '点击'], name: 'clicks' },
   { keys: ['展示量', 'impr', 'impressions'], name: 'impressions' },
   { keys: ['单次点击成本', 'cpc', 'CPC'], name: 'cpc' },
   { keys: ['目标竞价', 'bid', '竞价'], name: 'bid' },
-  { keys: ['投放状态', '状态', 'state'], name: 'state' },
+  { keys: ['投放状态', '状态', 'state', 'status'], name: 'state' },
   { keys: ['Campaign ID', '广告活动ID', 'campaignId'], name: 'campaignId' },
   { keys: ['Ad Group ID', '广告组ID', 'adGroupId'], name: 'adGroupId' },
-  { keys: ['关键词ID', '商品定向ID', 'keywordId', 'externalId', 'Target ID'], name: 'externalId' },
+  { keys: ['关键词ID', '商品定向ID', 'keywordId', 'keyword id', 'product targeting id', 'externalId', 'Target ID'], name: 'externalId' },
   { keys: ['日期', 'date'], name: 'date' },
 ];
 
@@ -320,12 +320,14 @@ async function parseReportFile(filePath: string): Promise<ParsedReport> {
 
   const findIdx = (keywords: string[]): number => {
     const lower = keywords.map((k) => k.toLowerCase());
-    return header.findIndex((h) => lower.some((k) => h.toLowerCase().includes(k)));
+    const exact = header.findIndex(h => lower.includes(h.toLowerCase()));
+    if (exact >= 0) return exact;
+    return header.findIndex(h => lower.some(k => !['cost','bid','target','targeting'].includes(k) && h.toLowerCase().includes(k)));
   };
   const spendIdx = findIdx(['花费', 'spend', '总成本', 'cost']);
   const clicksIdx = findIdx(['点击量', 'clicks']);
   const salesIdx = findIdx(['7天总销售额', 'attributedSales7d', '销售额', 'sales']);
-  const ordersIdx = findIdx(['7天总订单数', 'attributedUnitsOrdered7d', '订单数', '购买量', 'purchases']);
+  const ordersIdx = findIdx(['7天总订单数', 'attributedUnitsOrdered7d', '订单数', '购买量', 'purchases', '7 day total orders']);
   // E1：必需指标列（搜索词报告与新版 Targeting 报告列名不同：旧=花费/7天总销售额/7天总订单数，新=总成本/购买量/销售额）
   const missing: string[] = [];
   if (spendIdx < 0) missing.push('花费/总成本(spend/cost)');
@@ -395,7 +397,7 @@ function toDateStr(v: unknown): string | null {
 }
 
 /** 双报告一致性（E4 前置）：spend/orders 偏差 + 日期窗口比对（P0-4） */
-function computeConsistency(
+export function computeConsistency(
   search: ParsedReport,
   targeting: ParsedReport,
   startDate?: string,

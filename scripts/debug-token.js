@@ -1,5 +1,5 @@
 const { jwtVerify, SignJWT } = require('jose');
-const SECRET = new TextEncoder().encode('TradeERP_Dev_Secret_Key_2026');
+const SECRET = new TextEncoder().encode('REDACTED');
 
 async function test() {
   // 创建 token

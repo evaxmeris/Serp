@@ -52,6 +52,11 @@ def _col_index(letter: str) -> int:
 def parse_xlsx(path: str) -> list[dict]:
     """解析亚马逊搜索词报告 xlsx，返回 [{列索引: 值}]，仅 sheet1。"""
     with zipfile.ZipFile(path) as z:
+        strings = []
+        if 'xl/sharedStrings.xml' in z.namelist():
+            shared = ET.fromstring(z.read('xl/sharedStrings.xml'))
+            strings = [''.join(t.text or '' for t in item.iter(_q('t')))
+                       for item in shared.iter(_q('si'))]
         xml = z.read('xl/worksheets/sheet1.xml')
         root = ET.fromstring(xml)
         rows = []
@@ -69,6 +74,10 @@ def parse_xlsx(path: str) -> list[dict]:
                 else:
                     vnode = c.find(_q('v'))
                     v = vnode.text if vnode is not None else ''
+                if t == 's':
+                    if not v or not v.isdigit() or int(v) >= len(strings):
+                        raise ValueError('Excel 共享字符串索引无效')
+                    v = strings[int(v)]
                 cells[idx] = v
             if cells:
                 rows.append(cells)
@@ -112,7 +121,18 @@ def _f(x, default: float = 0.0) -> float:
 # ─── 双维度聚合 ───
 def aggregate(rows: list[dict], header: list[str]) -> dict:
     """返回 {account, campaigns, combos, terms} 两套聚合结果。"""
+    aliases = {
+        '广告活动名称': ('campaign name',), '投放': ('targeting','keyword text'),
+        '匹配类型': ('match type',), '客户搜索词': ('customer search term','search term'),
+        '展示量': ('impressions',), '点击量': ('clicks',),
+        '单次点击成本': ('cost per click (cpc)','cpc'), '花费': ('spend','cost'),
+        '7天总销售额': ('7 day total sales','7 day total sales ($)','sales'),
+        '7天总订单数': ('7 day total orders (#)','7 day total orders','purchases'),
+    }
     def find_col(name_kw: str) -> Optional[int]:
+        for i,h in enumerate(header):
+            if h.strip().casefold() in aliases[name_kw]:
+                return i
         for i, h in enumerate(header):
             if name_kw in h:
                 return i
@@ -125,12 +145,13 @@ def aggregate(rows: list[dict], header: list[str]) -> dict:
         'cpc': find_col('单次点击成本'), 'spend': find_col('花费'),
         'sales': find_col('7天总销售额'), 'orders': find_col('7天总订单数'),
     }
-    if any(v is None for v in COLS.values()):
+    if any(v is None for k,v in COLS.items() if k!='cpc'):
         raise ValueError(f'报告列缺失: {COLS}')
 
     def g(r, name):
         return r.get(COLS[name], '')
 
+    owners = {}
     acc: dict = {'spend': 0.0, 'sales': 0.0, 'orders': 0, 'clicks': 0}
     camps: dict[str, dict] = defaultdict(lambda: {'spend': 0.0, 'sales': 0.0, 'orders': 0, 'clicks': 0})
     combos: dict[tuple, dict] = defaultdict(lambda: {'spend': 0.0, 'sales': 0.0, 'orders': 0, 'clicks': 0, 'impr': 0})
@@ -147,7 +168,10 @@ def aggregate(rows: list[dict], header: list[str]) -> dict:
         camps[camp]['spend'] += spend; camps[camp]['sales'] += sales
         camps[camp]['orders'] += orders; camps[camp]['clicks'] += clicks
 
-        key = (g(r, 'target'), g(r, 'match'))
+        key = (g(r, 'target'), g(r, 'match').upper())
+        if key in owners and owners[key] != camp:
+            raise ValueError('同一投放词及匹配方式跨活动，请分活动分析')
+        owners[key] = camp
         d = combos[key]
         d['spend'] += spend; d['sales'] += sales
         d['orders'] += orders; d['clicks'] += clicks; d['impr'] += impr
@@ -374,12 +398,12 @@ def analyze_expansion_space(terms: list[dict], combos: list[dict],
 
 
 # ─── 决策引擎（v8 分层，以盈亏平衡 ACoS 为锚） ───
-def decide_combo(c: dict, cfg: AnalyzerConfig, stop_spend: float) -> str:
+def decide_combo(c: dict, cfg: AnalyzerConfig, stop_spend: float | None) -> str:
     o, s, ac, cl = c['orders'], c['spend'], c['acos'], c['clicks']
     if is_risk_term(c['target'], cfg):
         return '暂停+否定（合规风险词）'
     if o == 0:
-        if s >= stop_spend:
+        if stop_spend is not None and s >= stop_spend:
             return f'暂停（花费${s:.0f}≥止损线${stop_spend:.0f}仍0单）'
         if cl >= cfg.negate_clicks:
             return f'暂停+否定（点击{cl}≥阈值{cfg.negate_clicks}仍0单）'
@@ -413,21 +437,24 @@ def parse_targeting_report(path: str) -> dict:
     v16 兼容新版 Targeting CSV 列名：投放方案／投放匹配类型／投放状态／目标竞价／总成本／购买量
     """
     rows = parse_table(path)
-    header = [rows[0].get(i, '') for i in sorted(rows[0])]
+    header = [rows[0].get(i, '') for i in range(max(rows[0])+1)]
     def find_col(*kws):
+        for i,h in enumerate(header):
+            if h.strip().casefold() in [k.casefold() for k in kws]:
+                return i
         for kw in kws:
             for i, h in enumerate(header):
                 if kw in h:
                     return i
         return None
     C = {
-        'target': find_col('投放方案', '投放', '关键词'),
-        'match': find_col('匹配类型'),
-        'status': find_col('投放状态', '状态'),
+        'target': find_col('投放方案', '投放', '关键词', 'Targeting'),
+        'match': find_col('匹配类型', 'Match Type'),
+        'status': find_col('投放状态', '状态', 'Status'),
         'bid': find_col('目标竞价', '竞价', 'Bid'),
-        'spend': find_col('花费', '总成本', 'Cost'),
-        'sales': find_col('7天总销售额', '销售额'),
-        'orders': find_col('7天总订单数', '订单', '购买量'),
+        'spend': find_col('花费', '总成本', 'Cost', 'Spend'),
+        'sales': find_col('7天总销售额', '销售额', '7 Day Total Sales'),
+        'orders': find_col('7天总订单数', '订单', '购买量', '7 Day Total Orders'),
         'clicks': find_col('点击量', 'Clicks'),
     }
     if C['target'] is None or C['bid'] is None:
@@ -439,9 +466,14 @@ def parse_targeting_report(path: str) -> dict:
         tgt = (r.get(C['target'], '') or '').strip()
         if not tgt:
             continue
-        mt = (r.get(C['match'], '') or '').strip() or '-'
+        mt = (r.get(C['match'], '') or '').strip().upper() or '-'
+        if mt in bids.get(tgt, {}):
+            raise ValueError('投放词及匹配方式重复，请按活动和广告组拆分报告再分析')
         bid = _f(r.get(C['bid']))
+        if not 0 < bid < float('inf'):
+            raise ValueError('投放报告缺少有效出价，请核对 Bid，不能使用 CPC 替代')
         st = (r.get(C['status'], '') or '').strip() or '未知'
+        st = {'启用':'ENABLED','已启用':'ENABLED','暂停':'PAUSED','已暂停':'PAUSED'}.get(st,st.upper())
         bids.setdefault(tgt, {})[mt] = bid
         status.setdefault(tgt, {})[mt] = st
         combos.append({
@@ -462,8 +494,8 @@ def analyze_report(search_report_path: str, targeting_report_path: str | None = 
     bids: 手动传入竞价（优先于投放报告；用于无投放报告时）
     """
     cfg = cfg or AnalyzerConfig()
-    rows = parse_xlsx(search_report_path)
-    header = [rows[0].get(i, '') for i in sorted(rows[0])]
+    rows = parse_table(search_report_path)
+    header = [rows[0].get(i, '') for i in range(max(rows[0])+1)]
     agg = aggregate(rows[1:], header)
 
     # v15：投放报告 → 自动读 bid + 状态（手动 bids 优先）
@@ -475,6 +507,8 @@ def analyze_report(search_report_path: str, targeting_report_path: str | None = 
 
     A = agg['account']
     stop_spend = round(A['aov'] * cfg.stop_spend_ratio, 2)
+    if stop_spend <= 0:
+        stop_spend = None  # 无有效客单价时只使用独立阈值
     total_orders = max(A['orders'], 1)
 
     # 维度1：组合决策
@@ -489,8 +523,8 @@ def analyze_report(search_report_path: str, targeting_report_path: str | None = 
         if t['orders'] == 0:
             if is_risk_term(t['term'], cfg):
                 neg_list.append({**t, 'reason': '合规风险词（胸/臀增长类宣称，受限商品政策）'})
-            elif t['clicks'] >= cfg.negate_clicks or t['spend'] >= stop_spend:
-                neg_list.append({**t, 'reason': f'达双标准（点击{t["clicks"]}≥{cfg.negate_clicks} 或 花费${t["spend"]:.1f}≥${stop_spend:.0f}）仍0单'})
+            elif t['clicks'] >= cfg.negate_clicks or (stop_spend is not None and t['spend'] >= stop_spend):
+                neg_list.append({**t, 'reason': f'点击{t["clicks"]}、花费${t["spend"]:.2f}，达到点击或花费阈值且仍0单'})
             elif t['spend'] >= cfg.watch_spend:
                 watch_list.append({**t, 'reason': f'花费${t["spend"]:.1f}偏高仍0单，未达双标准 → 降竞价观察'})
             elif any(k in t['term'].lower() for k in cfg.irrelevant_terms):

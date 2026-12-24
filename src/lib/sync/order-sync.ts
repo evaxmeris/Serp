@@ -13,6 +13,9 @@
  * 6. 重试机制：指数退避，最多 3 次
  */
 
+import {syncDiagnostic} from './sync-diagnostic'
+import type {Prisma} from '@prisma/client'
+import { initialShopId, retailScope } from './retail-scope';
 import { prisma } from '@/lib/prisma';
 import { decryptCredentials } from '@/lib/crypto-utils';
 import { platformRegistry } from './registry';
@@ -94,11 +97,13 @@ async function fetchWithRetry(
   params: { page?: number; pageSize: number; createdAtStart?: Date },
   config: PlatformConfig,
   platformCode: string,
+  check?:()=>Promise<void>,
 ): Promise<{ orders: UnifiedOrder[]; retryCount: number }> {
   let lastError: Error | null = null;
   const maxRetries = 3;
   
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    await check?.()
     try {
       const orders = await adapter.fetchOrders(params, config);
       return { orders, retryCount: attempt }; // attempt=0 表示首次成功，无需重试
@@ -107,7 +112,7 @@ async function fetchWithRetry(
       
       // 判断是否可重试
       if (!isRetryableError(lastError)) {
-        console.error(`[Sync ${platformCode}] 不可重试错误（跳过重试）: ${lastError.message}`);
+        console.error(`[Sync ${platformCode}] 不可重试错误（跳过重试）: ${syncDiagnostic(platformCode,lastError)}`);
         throw lastError;
       }
       
@@ -121,7 +126,7 @@ async function fetchWithRetry(
       const delayMs = Math.pow(2, attempt) * 1000;
       console.warn(
         `[Sync ${platformCode}] 第 ${attempt + 1}/${maxRetries} 次重试 ` +
-        `（等待 ${delayMs / 1000}s，错误: ${lastError.message}）`
+        `（等待 ${delayMs / 1000}s，错误: ${syncDiagnostic(platformCode,lastError)}）`
       );
       await sleep(delayMs);
     }
@@ -197,7 +202,7 @@ export async function executePlatformSync(
   });
   
   try {
-    // 3. 获取平台配置（多站点：优先精确匹配 marketplaceId，退化到该平台的任一配置）
+    // 3. 获取平台配置（显式站点禁止回退到其他站点）
     const platformConfig =
       (await prisma.platformSyncConfig.findUnique({
         where: {
@@ -207,7 +212,7 @@ export async function executePlatformSync(
           },
         },
       })) ||
-      (await prisma.platformSyncConfig.findFirst({
+      (!marketplaceId && await prisma.platformSyncConfig.findFirst({
         where: { platformCode },
         orderBy: { updatedAt: 'desc' },
       }));
@@ -244,6 +249,8 @@ export async function executePlatformSync(
       rawSettings?.marketplaceId ||
       '';
     
+    if (platformCode === 'amazon' && [decryptedCredentials?.marketplaceId,rawSettings.marketplaceId]
+      .some(site=>site && site!==effectiveMarketplaceId)) throw Error('站点配置不一致，已停止订单同步');
     // 构建配置对象
     const config: PlatformConfig = {
       id: platformConfig.id,
@@ -252,20 +259,46 @@ export async function executePlatformSync(
       enabled: platformConfig.enabled,
       syncIntervalMin: platformConfig.syncIntervalMin,
       credentials: effectiveMarketplaceId
-        ? { marketplaceId: effectiveMarketplaceId, ...decryptedCredentials }
+        ? { ...decryptedCredentials, marketplaceId: effectiveMarketplaceId }
         : decryptedCredentials,
       settings: Object.keys(rawSettings).length > 0 ? rawSettings : undefined,
     };
     
+    let binding:OrderBinding|undefined
+    let shopCheck:(()=>Promise<void>)|undefined
+    if(platformCode==='amazon' && effectiveMarketplaceId==='ATVPDKIKX0DER' && triggerType==='scheduled'){
+      const seller=decryptedCredentials?.sellerId
+      if(!seller || seller===effectiveMarketplaceId || !/^[A-Z0-9]{2,32}$/.test(seller))
+        throw Error('美站订单调度需先核实卖家归属')
+      const initial=await verifiedAmazonShop(effectiveMarketplaceId,seller)
+      binding={shopId:initial.id,shopVersion:initial.updatedAt,configId:platformConfig.id,configVersion:platformConfig.updatedAt}
+      shopCheck=async()=>{
+        const current=await verifiedAmazonShop(effectiveMarketplaceId,seller)
+        if(current.id!==initial.id||+current.updatedAt!==+initial.updatedAt)throw Error('订单同步期间店铺版本变化')
+      }
+    }
     // 4. 获取上次同步时间
     const lastSyncAt = platformConfig.lastSyncAt;
 
     // 5. 拉取订单（基于时间的增量同步）
+    const amazon=platformCode==='amazon'
+    const checkpoint=amazon
+      ? {id:platformConfig.id,updatedAt:platformConfig.updatedAt,enabled:true,isSyncing:false}
+      : {id:platformConfig.id}
+    const checkSource=amazon?async()=>{
+      const state=await prisma.platformSyncConfig.findUnique({where:{id:platformConfig.id},
+        select:{isSyncing:true,updatedAt:true,enabled:true}})
+      if(state?.isSyncing)throw Error('库存同步占用')
+      if(!state?.enabled||+state.updatedAt!==+platformConfig.updatedAt)throw Error('拉取期间订单同步配置变化')
+      await shopCheck?.()
+    }:undefined
+    const cutoff=new Date(Date.now()-(amazon?180000:0))
     const fetchParams = {
+      hasMore: undefined as boolean|undefined,
       page: 1,
       pageSize: 50,
-      createdAtStart: lastSyncAt || undefined,
-      createdAtEnd: new Date(), // 以当前时间作为结束时间，确保增量同步
+      createdAtStart: amazon && lastSyncAt ? new Date(Math.min(+lastSyncAt,+cutoff)-60000) : lastSyncAt || undefined,
+      createdAtEnd: cutoff,
     };
 
     let allOrders: UnifiedOrder[] = [];
@@ -280,6 +313,7 @@ export async function executePlatformSync(
         fetchParams,
         config,
         platformCode,
+        checkSource,
       );
       totalRetryCount += retryCount;
 
@@ -288,7 +322,7 @@ export async function executePlatformSync(
       }
 
       // 检查是否有更多页
-      if (orders.length < fetchParams.pageSize) {
+      if (!(fetchParams.hasMore ?? (orders.length >= fetchParams.pageSize))) {
         hasMore = false;
       } else {
         fetchParams.page = (fetchParams.page || 1) + 1;
@@ -296,22 +330,32 @@ export async function executePlatformSync(
 
       // 安全限制：防止死循环，最多拉取 MAX_PAGES 页
       if (fetchParams.page > MAX_PAGES) {
+        if(amazon)throw Error('订单分页超限，保留原同步进度')
         console.warn(`[Sync ${platformCode}] 已达最大分页限制 (${MAX_PAGES})，停止拉取（共 ${allOrders.length} 条）`);
         hasMore = false;
       }
     }
     
+    // 网络分页期间配置可能被停用或换绑，旧响应不得推进新凭据的进度。
+    await checkSource?.()
     // 6. 处理每个订单（按 B2B / RETAIL 分流）
     let synced = 0;
     let failed = 0;
     
+    const pinned=binding
+    const notifications:UnifiedOrder[]=[]
     for (const order of allOrders) {
       try {
-        await processSingleOrder(order, config);
+        if(pinned&&order.platformCode!=='amazon')throw Error('美站调度收到其他平台订单')
+        const created=pinned?await prisma.$transaction(async tx=>{
+          await lockBinding(tx,pinned)
+          return processRetailOrder(order,effectiveMarketplaceId,config.credentials.sellerId,tx,pinned.shopId)
+        }):await processSingleOrder(order,config)
+        if(created)notifications.push(order);
         synced++;
       } catch (error) {
         failed++;
-        const errorMsg = `订单 ${order.platformOrderId} 同步失败：${error instanceof Error ? error.message : String(error)}`;
+        const errorMsg = amazon?syncDiagnostic(platformCode,error):`订单 ${order.platformOrderId} 同步失败：${error instanceof Error ? error.message : String(error)}`;
         errors.push(errorMsg);
         console.error(`[Sync ${platformCode}] ${errorMsg}`);
       }
@@ -320,25 +364,20 @@ export async function executePlatformSync(
     // 7. 更新平台配置（仅在同步成功后更新 lastSyncAt，避免失败时丢失订单）
     const syncStatus = errors.length > 0 && synced > 0 ? 'partial' : errors.length > 0 ? 'failed' : 'success';
     
-    // 只在同步成功或部分成功时更新 lastSyncAt
-    if (syncStatus !== 'failed') {
-      await prisma.platformSyncConfig.update({
-        where: { id: platformConfig.id },
-        data: {
-          lastSyncAt: new Date(),
-          lastSyncStatus: syncStatus,
-        },
-      });
-    } else {
-      // 同步失败时只更新状态，不更新 lastSyncAt（保留上次成功时间以便重试）
-      await prisma.platformSyncConfig.update({
-        where: { id: platformConfig.id },
-        data: {
-          lastSyncStatus: syncStatus,
-        },
-      });
-    }
-    
+    // Amazon 只推进至完整成功的查询上界，失败后重放。
+    const advance=amazon?syncStatus==='success':syncStatus!=='failed'
+    const saveProgress=(tx:Prisma.TransactionClient)=>tx.platformSyncConfig.update({
+      where:checkpoint,
+      data:{lastSyncStatus:syncStatus,...(advance?{lastSyncAt:amazon?cutoff:new Date()}:{})}
+    })
+    if(pinned){
+      await prisma.$transaction(async tx=>{
+        await lockBinding(tx,pinned)
+        await verifiedAmazonShop(effectiveMarketplaceId,config.credentials.sellerId,tx)
+        await saveProgress(tx)
+      })
+    }else await saveProgress(prisma)
+
     // 8. 更新同步日志
     const durationMs = Date.now() - startTime;
     await prisma.platformSyncLog.update({
@@ -356,8 +395,8 @@ export async function executePlatformSync(
     });
     
     // 9. 如果有新订单，通知业务员
-    if (synced > 0) {
-      await notifySalesRep(platformCode, allOrders.slice(0, synced));
+    if (notifications.length) {
+      await notifySalesRep(platformCode, notifications);
     }
     
     return {
@@ -378,12 +417,13 @@ export async function executePlatformSync(
       data: {
         status: 'failed',
         retryCount: totalRetryCount,
-        errorMessage: error instanceof Error ? error.message : String(error),
+        errorMessage: syncDiagnostic(platformCode,error),
         completedAt: new Date(),
         durationMs,
       },
     });
     
+    if(platformCode==='amazon')throw Error(syncDiagnostic(platformCode,error))
     throw error;
   } finally {
     // 释放互斥锁
@@ -403,12 +443,33 @@ export async function executePlatformSync(
 async function processSingleOrder(
   order: UnifiedOrder,
   config: PlatformConfig
-): Promise<void> {
+): Promise<boolean> {
   if (isRetailPlatform(order.platformCode)) {
-    await processRetailOrder(order, config.marketplaceId || '');
-    return;
+    return processRetailOrder(order, config.marketplaceId || '',order.platformCode==='amazon'?config.credentials.sellerId:undefined);
   }
   await processB2BOrder(order);
+  return true;
+}
+
+type OrderBinding={shopId:string;shopVersion:Date;configId:string;configVersion:Date}
+
+// 只在写单时锁定已核对的配置和店铺，平台分页请求不持锁。
+async function lockBinding(tx:Prisma.TransactionClient,b:OrderBinding){
+  const locked=await tx.$queryRaw<{id:string}[]>`SELECT a.id FROM platform_sync_configs c, platform_accounts a
+    WHERE c.id=${b.configId} AND c.enabled AND NOT c."isSyncing" AND c."updatedAt"=${b.configVersion}
+      AND a.id=${b.shopId} AND a."isActive" AND NOT a."isTest" AND a."updatedAt"=${b.shopVersion}
+    FOR SHARE OF c,a`
+  if(locked.length!==1)throw Error('写入时订单配置或店铺版本变化')
+}
+
+async function verifiedAmazonShop(marketplaceId:string,sellerId:string,tx:Prisma.TransactionClient=prisma){
+  const shops=await tx.platformAccount.findMany({
+    where:{platformType:'AMAZON',accountId:marketplaceId},
+    select:{id:true,isActive:true,isTest:true,shopId:true,updatedAt:true},take:2
+  })
+  if(shops.length!==1||!shops[0].isActive||shops[0].isTest||shops[0].shopId!==sellerId||sellerId===marketplaceId)
+    throw Error('亚马逊店铺归属不唯一或不匹配')
+  return shops[0]
 }
 
 /**
@@ -418,19 +479,19 @@ async function processSingleOrder(
  * - 不创建 Customer（零售买家不是 B2B 客户主数据）
  * - 不创建 Order（B2B 账套只保留阿里国际站等 B2B 单）
  */
-async function processRetailOrder(order: UnifiedOrder, marketplaceId: string): Promise<void> {
-  const platformAccountId = await ensurePlatformAccount(order.platformCode, marketplaceId);
-  
-  await prisma.platformOrder.upsert({
-    where: {
-      platformCode_platformOrderId: {
-        platformCode: order.platformCode,
-        platformOrderId: order.platformOrderId,
-      },
-    },
-    create: mapUnifiedOrderToPlatformOrder(order, platformAccountId, marketplaceId || undefined),
-    update: mapUnifiedOrderToPlatformOrderUpdate(order, marketplaceId || undefined),
+async function processRetailOrder(order: UnifiedOrder, marketplaceId: string,sellerId?:string,tx:Prisma.TransactionClient=prisma,expectedShop?:string): Promise<boolean> {
+  if (marketplaceId && order.marketplaceId && marketplaceId !== order.marketplaceId)
+    throw Error('订单归属站点与同步配置不符');
+  marketplaceId = marketplaceId || order.marketplaceId || '';
+  const platformAccountId = sellerId ? (await verifiedAmazonShop(marketplaceId,sellerId,tx)).id : await ensurePlatformAccount(order.platformCode, marketplaceId);
+  if(expectedShop&&expectedShop!==platformAccountId)throw Error('订单店铺版本变化')
+  const saved=await tx.platformOrder.upsert({
+    select:{syncVersion:true},
+    where: {...retailScope(order.platformCode, order.platformOrderId, platformAccountId, marketplaceId || null),...(sellerId?{OR:[{sellerId:null},{sellerId}]}:{})},
+    create: {...mapUnifiedOrderToPlatformOrder(order, platformAccountId, marketplaceId || undefined),sellerId},
+    update: {...mapUnifiedOrderToPlatformOrderUpdate(order, marketplaceId || undefined),sellerId},
   });
+  return saved.syncVersion===1;
 }
 
 /**
@@ -507,7 +568,7 @@ async function ensurePlatformAccount(platformCode: string, marketplaceId: string
       platformName,
       accountName: marketplaceId ? `${platformName} (${marketplaceId})` : platformName,
       accountId: accountKey,
-      shopId: marketplaceId || null,
+      shopId: initialShopId(platformCode, marketplaceId),
       region: marketplaceId || null,
       isActive: true,
     },
@@ -599,7 +660,7 @@ async function notifySalesRep(platformCode: string, orders: UnifiedOrder[]): Pro
         },
       });
     } catch (error) {
-      console.error(`[Sync ${platformCode}] 创建通知审计日志失败：`, error);
+      console.error(`[Sync ${platformCode}] 创建通知审计日志失败：`, syncDiagnostic(platformCode,error));
     }
   }
 

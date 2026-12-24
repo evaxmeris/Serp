@@ -38,6 +38,10 @@ async function authorizeTick(request: NextRequest): Promise<{ ok: true; via: str
     request.headers.get('x-sync-token') ||
     (request.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
 
+  const restricted=process.env.SYNC_US_ORDERS_TOKEN
+  if(restricted && restricted.length>=32 && headerToken && timingSafeEquals(headerToken,restricted)){
+    return {ok:true,via:'us-orders'}
+  }
   if (configured && configured.length >= 8 && headerToken && timingSafeEquals(headerToken, configured)) {
     return { ok: true, via: 'token' };
   }
@@ -60,18 +64,29 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const body = await request.json().catch(() => ({} as any));
+    const raw=await request.text()
+    let body
+    try { body=raw.length?JSON.parse(raw):{} } catch { body=null }
+    if(!body||typeof body!=='object'||Array.isArray(body))
+      return errorResponse('同步请求格式错误','INVALID_REQUEST',400)
+    if(body?.scope!==undefined && body.scope!=='amazon-us-orders')
+      return errorResponse('不支持的同步范围','INVALID_SCOPE',400)
+    if(auth.via==='us-orders' && body.scope!=='amazon-us-orders')
+      return errorResponse('仅允许美站订单调度','FORBIDDEN',403)
     const limit = Number(body?.limit);
-    const result = await runDueSyncJobs(Number.isFinite(limit) && limit > 0 ? limit : 5);
+    const result = await runDueSyncJobs(Number.isFinite(limit) && limit > 0 ? limit : 5,body?.scope==='amazon-us-orders');
 
+    if(auth.via==='us-orders')return successResponse({
+      claimed:result.claimed, outcomes:result.outcomes.map(o=>({status:o.status,itemsFound:o.itemsFound,itemsSynced:o.itemsSynced}))
+    })
     return successResponse(
       { ...result, via: auth.via },
       result.claimed > 0 ? `本轮执行 ${result.claimed} 个同步任务` : '本轮没有到期任务',
     );
   } catch (error) {
-    console.error('[Sync Tick] 执行失败:', error);
+    console.error('[Sync Tick] 执行失败');
     return errorResponse(
-      error instanceof Error ? error.message : '调度执行失败',
+      '调度执行失败',
       'TICK_FAILED',
       500,
     );

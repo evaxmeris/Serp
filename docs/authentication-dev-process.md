@@ -226,7 +226,7 @@ src/
 **必需配置**:
 ```bash
 # JWT 签名密钥（必须 >= 32 字符）
-NEXTAUTH_SECRET="your-secret-key-here-min-32-chars-long"
+NEXTAUTH_SECRET="REDACTED"
 # 站点 URL（必须与实际访问地址一致）
 NEXTAUTH_URL="https://your-domain.com"
 ```

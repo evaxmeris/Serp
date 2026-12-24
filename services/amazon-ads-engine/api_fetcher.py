@@ -34,7 +34,8 @@ def _is_configured(cfg: dict) -> bool:
     """凭据是否齐全（client_id/client_secret/refresh_token 三件套 + profile_id）"""
     return bool(
         cfg.get("client_id") and cfg.get("client_secret")
-        and cfg.get("refresh_token") and cfg.get("profile_id")
+        and cfg.get("refresh_token") and str(cfg.get("profile_id") or "").strip().isascii()
+        and str(cfg.get("profile_id") or "").strip().isdigit()
     )
 
 
@@ -51,6 +52,7 @@ class ApiFetcher:
                 "refresh_token": self.config["refresh_token"],
                 "marketplace": self.config.get("marketplace", "US"),
             })
+            auth.set_profile_id(str(self.config["profile_id"]).strip())
             self._client = AdsApiClient(auth, dry_run=self.dry_run)
 
     # ─── 1. 读投放词设置（bid/状态） ───

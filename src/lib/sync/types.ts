@@ -166,6 +166,8 @@ export interface AuthResult {
 // ============================================
 
 export interface FetchOrdersParams {
+  /** 由游标型适配器回填。一次同步复用同一参数对象。 */
+  hasMore?: boolean;
   page?: number;
   pageSize?: number;
   status?: string;

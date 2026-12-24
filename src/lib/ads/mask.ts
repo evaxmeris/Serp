@@ -13,6 +13,6 @@
  */
 export function maskCredential(value: string | null | undefined): string {
   if (!value) return '';
-  const v = value.length > 4 ? value.slice(-4) : value;
+  const v = value.length > 4 ? value.slice(-4) : '';
   return `****${v}`;
 }

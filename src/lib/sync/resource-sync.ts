@@ -10,6 +10,7 @@
  *   - 任何单资源失败都收敛成结果对象，由路由决定 HTTP 状态（默认 200 + status=failed）
  */
 
+import {syncDiagnostic} from './sync-diagnostic'
 import { executePlatformSync } from './order-sync';
 import { executeSnapshotSync } from './inventory-sync';
 import type { ResourceSyncResult } from './inventory-sync';
@@ -68,7 +69,7 @@ async function runOrdersSync(
       itemsFound: 0,
       itemsSynced: 0,
       itemsFailed: 0,
-      errors: [error instanceof Error ? error.message : String(error)],
+      errors: [syncDiagnostic(platformCode,error)],
       durationMs: Date.now() - started,
     };
   }

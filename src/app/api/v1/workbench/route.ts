@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getUserFromRequest } from '@/lib/auth-unified';
 import { errorResponse, successResponse } from '@/lib/api-response';
 import { validateOrReturn } from '@/lib/api-validation';
+import { prisma } from '@/lib/prisma';
 import { buildWorkbench } from '@/lib/workbench';
 
 /**
@@ -40,7 +41,23 @@ export async function GET(request: NextRequest) {
       roleOverride: v.data.role ?? null,
     });
 
-    return successResponse(payload);
+    if (v.data.role) return successResponse(payload);
+    const grants = await prisma.userRole.findMany({
+      where: { userId: session.id, user: { isActive: true, isApproved: true, disabledAt: null }, role: { isActive: true } },
+      select: { role: { select: { name: true, permissions: {
+        where: { permission: { isActive: true, code: { in: ['dashboard:view', 'ads:view'] } } },
+        select: { permission: { select: { code: true } } },
+      } } } },
+    });
+    const can = (code: string) => grants.some(({role}) =>
+      role.name === 'super-admin' || role.permissions.some(p => p.permission.code === code));
+    const ads = can('ads:view');
+    const siteReview = grants.some(g => g.role.name === 'super-admin');
+    const response = successResponse({ ...payload, portal: {
+      knowledge: can('dashboard:view'), ads, siteReview, sites: process.env.NODE_ENV === 'development' && siteReview,
+    } });
+    response.headers.set('Cache-Control', 'private, no-store');
+    return response;
   } catch (error) {
     console.error('获取工作台数据失败:', error);
     return errorResponse('获取工作台数据失败');

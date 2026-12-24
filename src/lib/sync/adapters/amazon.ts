@@ -40,12 +40,6 @@ import {
   UnifiedListingSnapshot,
 } from '../types';
 
-/** 平台数字字段容错：null/空串/非法值一律按 0 处理（SP-API 字段常缺省） */
-function toInt(v: unknown): number {
-  const n = Number(v);
-  return Number.isFinite(n) ? Math.trunc(n) : 0;
-}
-
 // ============================================
 // 常量
 // ============================================
@@ -81,8 +75,9 @@ interface SpApiCredentials {
   lwaClientId: string;
   lwaClientSecret: string;
   lwaRefreshToken: string;
-  awsAccessKeyId: string;
-  awsSecretAccessKey: string;
+  /** 可选：新版 SP-API 已支持 LWA-only 调用，配置后才附加 SigV4 签名头 */
+  awsAccessKeyId?: string;
+  awsSecretAccessKey?: string;
   marketplaceId: string;
   region: { endpoint: string; awsRegion: string };
   sellerId?: string;
@@ -106,18 +101,23 @@ export class AmazonAdapter extends BasePlatformAdapter {
   /** LWA access_token 缓存（按 refreshToken 区分） */
   private tokenCache = new Map<string, LwaTokenCache>();
 
+  /** 订单翻页状态缓存（NextToken 续页，跨 fetchOrders 调用保持） */
+  private orderPageState = new WeakMap<FetchOrdersParams, { config: PlatformConfig; page: number; seen: Set<string>; nextToken?: string }>();
+
   // ------------------------------------------
   // 凭证解析
   // ------------------------------------------
 
   private resolveCredentials(config: PlatformConfig): SpApiCredentials {
     const c = config.credentials || {};
+    if(config.marketplaceId && c.marketplaceId && config.marketplaceId!==c.marketplaceId)
+      throw new Error('亚马逊站点配置不一致');
     const regionKey = (c.region || 'na').toLowerCase();
     const region = REGION_MAP[regionKey];
     if (!region) {
       throw this.handleError(new Error(`不支持的 region: ${regionKey}（可选 na/eu/fe）`), '凭证解析');
     }
-    const missing = ['lwaClientId', 'lwaClientSecret', 'lwaRefreshToken', 'awsAccessKeyId', 'awsSecretAccessKey']
+    const missing = ['lwaClientId', 'lwaClientSecret', 'lwaRefreshToken']
       .filter(k => !c[k]);
     if (missing.length > 0) {
       throw this.handleError(new Error(`缺少凭证字段: ${missing.join(', ')}`), '凭证解析');
@@ -128,7 +128,7 @@ export class AmazonAdapter extends BasePlatformAdapter {
       lwaRefreshToken: c.lwaRefreshToken,
       awsAccessKeyId: c.awsAccessKeyId,
       awsSecretAccessKey: c.awsSecretAccessKey,
-      marketplaceId: c.marketplaceId || DEFAULT_MARKETPLACE,
+      marketplaceId: config.marketplaceId || c.marketplaceId || DEFAULT_MARKETPLACE,
       region,
       sellerId: c.sellerId,
     };
@@ -162,6 +162,7 @@ export class AmazonAdapter extends BasePlatformAdapter {
       return cached.accessToken;
     }
     const res = await fetch(LWA_TOKEN_URL, {
+      redirect:'error',signal:AbortSignal.timeout(30000),
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -172,8 +173,7 @@ export class AmazonAdapter extends BasePlatformAdapter {
       }).toString(),
     });
     if (!res.ok) {
-      const text = await res.text();
-      throw this.handleError(new Error(`LWA token 获取失败 HTTP ${res.status}: ${text}`), 'LWA 认证');
+      throw this.handleError(new Error(`LWA token 获取失败 HTTP ${res.status}`), 'LWA 认证');
     }
     const data = await res.json() as { access_token: string; expires_in?: number };
     const expiresIn = (data.expires_in || 3600) * 1000;
@@ -252,12 +252,18 @@ export class AmazonAdapter extends BasePlatformAdapter {
     method: string,
     path: string,
     query: Record<string, string> = {},
+    retryCount = 0,
   ): Promise<any> {
     const url = new URL(`${creds.region.endpoint}${path}`);
-    const authHeaders = this.signRequest(creds, method, url.host, path, query);
+    // 新版 SP-API 支持 LWA-only 调用；仅当配置了 IAM 凭证时才附加 SigV4 签名头
+    const hasIam = Boolean(creds.awsAccessKeyId && creds.awsSecretAccessKey);
+    const authHeaders = hasIam
+      ? this.signRequest(creds, method, url.host, path, query)
+      : {};
     Object.entries(query).forEach(([k, v]) => url.searchParams.set(k, v));
 
     const res = await fetch(url.toString(), {
+      redirect:'error',signal:AbortSignal.timeout(30000),
       method,
       headers: {
         ...authHeaders,
@@ -266,14 +272,21 @@ export class AmazonAdapter extends BasePlatformAdapter {
       },
     });
     if (res.status === 429) {
-      // 限流：等待后重试一次
-      this.log('warn', 'SP-API 限流 (429)，2 秒后重试');
-      await new Promise(r => setTimeout(r, 2000));
-      return this.spApiRequest(creds, accessToken, method, path, query);
+      // 限流：指数退避（Orders 接口恢复速率约 1 次/分钟，固定 2 秒重试永远打不出令牌桶）
+      const maxRetries = 10;
+      if (retryCount >= maxRetries) {
+        throw this.handleError(new Error(`SP-API ${method} 限流超过 ${maxRetries} 次重试`), 'API 请求');
+      }
+      const retryAfter=res.headers.get('retry-after')
+      const delay=retryAfter&&/^\d+$/.test(retryAfter)?Number(retryAfter)*1000:retryAfter?Date.parse(retryAfter)-Date.now():0
+      if(delay>120000)throw new Error('SP-API 限流，稍后重新读取')
+      const waitMs = Math.max(Number.isFinite(delay)?delay:0,Math.min(2000 * Math.pow(2, retryCount), 60000));
+      this.log('warn', `SP-API 限流 (429)，${waitMs / 1000} 秒后第 ${retryCount + 1} 次重试`);
+      await new Promise(r => setTimeout(r, waitMs));
+      return this.spApiRequest(creds, accessToken, method, path, query, retryCount + 1);
     }
     if (!res.ok) {
-      const text = await res.text();
-      throw this.handleError(new Error(`SP-API ${method} ${path} HTTP ${res.status}: ${text}`), 'API 请求');
+      throw this.handleError(new Error(`SP-API ${method} HTTP ${res.status}`), 'API 请求');
     }
     return res.json();
   }
@@ -300,57 +313,84 @@ export class AmazonAdapter extends BasePlatformAdapter {
       const accessToken = await this.getLwaAccessToken(creds);
 
       const createdAfter = (params.createdAtStart || new Date(Date.now() - 30 * 86400000)).toISOString();
-      const query: Record<string, string> = {
-        MarketplaceIds: creds.marketplaceId,
-        CreatedAfter: createdAfter,
-        MaxResultsPerPage: String(Math.min(params.pageSize || 50, 100)),
-      };
-      if (params.createdAtEnd) query.CreatedBefore = params.createdAtEnd.toISOString();
-      if (params.status) query.OrderStatuses = params.status;
 
-      const orders: UnifiedOrder[] = [];
-      let nextToken: string | undefined;
-      let page = 0;
-      const maxPages = params.page ? params.page : 10; // 默认最多翻 10 页防失控
-
-      do {
-        if (nextToken) {
-          query.NextToken = nextToken;
-          delete query.CreatedAfter;
-          delete query.CreatedBefore;
-          delete query.OrderStatuses;
-          delete query.MaxResultsPerPage;
+      const pageNum = params.page || 1;
+      const state = pageNum===1 ? undefined : this.orderPageState.get(params)
+      if(pageNum>1 && (!state || state.page+1!==pageNum || state.config!==config || !state.nextToken))
+        throw Error('订单分页上下文失效')
+      const seen=state?.seen??new Set<string>()
+      const query: Record<string, string> = {};
+      if (state?.nextToken) {
+        query.NextToken = state.nextToken;
+      } else {
+        query.MarketplaceIds = creds.marketplaceId;
+        query.CreatedAfter = createdAfter;
+        query.MaxResultsPerPage = String(Math.min(params.pageSize || 50, 100));
+        // SP-API 硬性规则：CreatedBefore 必须早于当前时间 2 分钟以上，否则 400
+        if (params.createdAtEnd) {
+          const clamped = Math.min(params.createdAtEnd.getTime(), Date.now() - 3 * 60 * 1000);
+          query.CreatedBefore = new Date(clamped).toISOString();
         }
-        const data = await this.spApiRequest(creds, accessToken, 'GET', '/orders/v0/orders', query);
-        const payload = data.payload || data;
-        for (const o of payload.Orders || []) {
-          orders.push(this.mapOrder(o));
-        }
-        nextToken = payload.NextToken;
-        page++;
-        if (nextToken) await this.rateLimit(30); // Orders API 限流约 0.0167/s 突发，保守限速
-      } while (nextToken && page < maxPages);
+        if (params.status) query.OrderStatuses = params.status;
+      }
 
-      this.log('info', `拉取订单 ${orders.length} 条（${page} 页）`);
+      const data = await this.spApiRequest(creds, accessToken, 'GET', '/orders/v0/orders', query);
+      const payload = data.payload || data;
+      if(data.errors?.length||!Array.isArray(payload.Orders)||payload.Orders.some((o:any)=>
+        !o?.AmazonOrderId||o.MarketplaceId!==creds.marketplaceId||!Number.isFinite(Date.parse(o.PurchaseDate))))
+        throw Error('订单列表不完整或站点不符')
+      const orders: UnifiedOrder[] = payload.Orders.map((o: any) => this.mapOrder(o));
+      const nextToken=payload.NextToken
+      if(nextToken!=null && (typeof nextToken!=='string'||!nextToken.trim()||seen.has(nextToken)))
+        throw Error('订单分页游标异常')
+      if(nextToken)seen.add(nextToken)
+      params.hasMore=!!nextToken
+      this.orderPageState.set(params,{config,page:pageNum,seen,nextToken})
       return orders;
     } catch (error) {
       throw this.handleError(error, 'fetchOrders');
     }
   }
 
-  async fetchOrderDetail(orderId: string, config: PlatformConfig): Promise<UnifiedOrder> {
+  async fetchOrderDetail(orderId: string, config: PlatformConfig, strictUs=false): Promise<UnifiedOrder> {
     try {
-      const { data: orderData } = await this.authedRequest(config, 'GET', `/orders/v0/orders/${orderId}`);
-      const order = (orderData.payload || orderData);
-
-      const { data: itemsData } = await this.authedRequest(config, 'GET', `/orders/v0/orders/${orderId}/orderItems`);
-      const itemsPayload = itemsData.payload || itemsData;
-
-      const unified = this.mapOrder(order);
-      unified.items = (itemsPayload.OrderItems || []).map((it: any) => this.mapOrderItem(it, order));
+      // 严格核验订单归属。所有分页都通过后才将明细交给调用者。
+      if(!/^\d{3}-\d{7}-\d{7}$/.test(orderId))throw Error('订单编号格式错误')
+      const path='/orders/v0/orders/'+orderId
+      const {data:orderData,creds}=await this.authedRequest(config,'GET',path)
+      const order=orderData.payload??orderData
+      if(order.AmazonOrderId!==orderId||order.MarketplaceId!==creds.marketplaceId)throw Error('订单或站点归属不符')
+      const usd=(amount:any)=>amount?.CurrencyCode==='USD'&&typeof amount.Amount==='string'&&/^\d+(?:\.\d{1,2})?$/.test(amount.Amount)
+      if(strictUs&&(creds.marketplaceId!==DEFAULT_MARKETPLACE||orderData.errors?.length||
+        order.OrderStatus!=='Shipped'||!usd(order.OrderTotal)||!Number.isFinite(Date.parse(order.PurchaseDate))))
+        throw Error('美站已发货订单头不完整')
+      const unified=this.mapOrder(order)
+      const tokens=new Set<string>(),ids=new Set<string>()
+      let next:string|undefined
+      do{
+        const {data}=await this.authedRequest(config,'GET',path+'/orderItems',next?{NextToken:next}:{})
+        const page=data.payload??data
+        if(page.AmazonOrderId!==orderId||!Array.isArray(page.OrderItems))throw Error('订单行归属或格式异常')
+        if(strictUs&&data.errors?.length)throw Error('订单行读取异常')
+        for(const item of page.OrderItems){
+          if(strictUs&&(!usd(item?.ItemPrice)||!item.SellerSKU?.trim()||!item.ASIN?.trim()))
+            throw Error('订单行缺少商品或价格')
+          if(typeof item?.OrderItemId!=='string'||!item.OrderItemId.trim()||ids.has(item.OrderItemId)||
+             !Number.isSafeInteger(item.QuantityOrdered)||item.QuantityOrdered<=0)throw Error('订单行编号重复或数量异常')
+          ids.add(item.OrderItemId)
+          unified.items.push(this.mapOrderItem(item,order))
+        }
+        next=page.NextToken
+        if(next!=null){
+          if(typeof next!=='string'||!next.trim()||tokens.has(next)||tokens.size>=99)throw Error('订单行分页异常')
+          tokens.add(next)
+        }
+      }while(next)
+      if(strictUs&&(!unified.items.length||unified.items.reduce((n,i)=>n+i.quantity,0)!==order.NumberOfItemsShipped))
+        throw Error('发货件数与行项目不符')
       return unified;
     } catch (error) {
-      throw this.handleError(error, `fetchOrderDetail(${orderId})`);
+      throw this.handleError(error, 'fetchOrderDetail');
     }
   }
 
@@ -358,28 +398,140 @@ export class AmazonAdapter extends BasePlatformAdapter {
   // 库存与清单（第一期只读扩展）
   // ------------------------------------------
 
-  /** FBA 库存汇总（details=false 只拿汇总，省限流） */
+  /** 全量镜像必须取完所有页，不能用不完整的结果清理本地 SKU。 */
   async fetchFbaInventory(config: PlatformConfig): Promise<any[]> {
-    const creds = this.resolveCredentials(config);
-    const { data } = await this.authedRequest(
-      config, 'GET', '/fba/inventory/v1/summaries',
-      { marketplaceIds: creds.marketplaceId, granularityType: 'Marketplace', granularityId: creds.marketplaceId, details: 'false' },
-    );
-    const payload = data.payload || data;
-    return payload.inventorySummaries || [];
+    const {marketplaceId}=this.resolveCredentials(config)
+    const query:Record<string,string>={marketplaceIds:marketplaceId,granularityType:'Marketplace',granularityId:marketplaceId,details:'true'}
+    const rows:any[]=[]
+    const tokens=new Set<string>()
+    for(let page=0;page<100;page++){
+      const {data}=await this.authedRequest(config,'GET','/fba/inventory/v1/summaries',query)
+      const payload=data?.payload
+      if(!Array.isArray(payload?.inventorySummaries)||data.errors?.length||
+         payload.granularity?.granularityId!==marketplaceId||payload.granularity?.granularityType!=='Marketplace')
+        throw Error('FBA 库存响应不完整或站点不符')
+      rows.push(...payload.inventorySummaries)
+      const next=data.pagination?.nextToken
+      if(next==null)return rows
+      if(typeof next!=='string'||!next.trim()||tokens.has(next))throw Error('FBA 分页游标异常')
+      tokens.add(next)
+      query.nextToken=next
+    }
+    throw Error('FBA 库存分页未完成')
+  }
+
+  /** 美站财务流水只读核对。状态变更或重复键冲突时放弃整个快照。 */
+  async fetchUsFinanceAudit(config: PlatformConfig, start: Date, end: Date) {
+    const {marketplaceId,sellerId}=this.resolveCredentials(config)
+    if(marketplaceId!==DEFAULT_MARKETPLACE || !(end>start) || +end- +start>30*86400000)
+      throw Error('财务核对站点或时间范围异常')
+    const query:Record<string,string>={marketplaceId,postedAfter:start.toISOString(),postedBefore:end.toISOString()}
+    const tokens=new Set<string>()
+    const seen=new Map<string,string>()
+    const rows:Array<{orderId:string|null,postedAt:number,seller:string,balanced:boolean,status:string,type:string,commissionLines:{sku:string,asin:string,quantity:number,cents:number}[]|null,fees:{commission:boolean,fba:boolean,other:boolean,nestedMismatch:boolean}}>=[]
+    const cents=(amount:any)=>{
+      const n=amount?.currencyAmount
+      if(amount?.currencyCode!=='USD'||typeof n!=='number'||!Number.isSafeInteger(Math.round(n*100))||
+        Math.abs(n*100-Math.round(n*100))>1e-6) throw Error('财务币种或金额异常')
+      return Math.round(n*100)
+    }
+    for(let page=0;page<100;page++){
+      const {data}=await this.authedRequest(config,'GET','/finances/2024-06-19/transactions',query)
+      const payload=data?.payload
+      if(data?.errors?.length||!Array.isArray(payload?.transactions))throw Error('财务响应不完整')
+      for(const t of payload.transactions){
+        const meta=t?.sellingPartnerMetadata
+        const seller=meta?.sellingPartnerId
+        const id=t?.transactionId
+        if(typeof id!=='string'||!id.trim()||typeof seller!=='string'||!seller.trim()||
+          (sellerId&&seller!==sellerId)||meta.marketplaceId!==marketplaceId||
+          (t.marketplaceDetails?.marketplaceId && t.marketplaceDetails.marketplaceId!==marketplaceId)||
+          !(Date.parse(t.postedDate)>=+start && Date.parse(t.postedDate)<=+end))
+          throw Error('财务流水归属异常')
+        const snapshot=JSON.stringify(t)
+        if(seen.has(id)){
+          if(seen.get(id)!==snapshot)throw Error('财务流水重复且内容冲突')
+          continue
+        }
+        seen.set(id,snapshot)
+        const ids=new Set<string>()
+        for(const ref of t.relatedIdentifiers??[]){
+          if(ref.relatedIdentifierName==='ORDER_ID'){
+            if(typeof ref.relatedIdentifierValue!=='string'||!ref.relatedIdentifierValue.trim())throw Error('订单引用异常')
+            ids.add(ref.relatedIdentifierValue)
+          }
+        }
+        if(ids.size>1)throw Error('订单引用冲突')
+        const total=cents(t.totalAmount)
+        const parts=t.breakdowns??[]
+        if(!Array.isArray(parts))throw Error('财务分项异常')
+        // 仅核对费用的覆盖情况。父项与子项不能相加，退款也不抵销原始费用记录。
+        const fees={commission:false,fba:false,other:false,nestedMismatch:false}
+        let commissions:number[]=[]
+        function inspect(parts:any[],depth:number){
+          if(depth>12)throw Error('财务分项层级异常')
+          let sum=0
+          for(const part of parts){
+            const value=cents(part.breakdownAmount)
+            sum+=value
+            if(!Number.isSafeInteger(sum))throw Error('财务分项合计超限')
+            const children=part.breakdowns??[]
+            if(!Array.isArray(children))throw Error('财务子项异常')
+            const name=String(part.breakdownType??'')
+            if(name==='Commission'){fees.commission=true;commissions.push(value)}
+            else if(/^FBA.*Fee$/.test(name))fees.fba=true
+            else if(!children.length&&/Fees?$/.test(name))fees.other=true
+            if(children.length){
+              if(inspect(children,depth+1)!==value)fees.nestedMismatch=true
+            }
+          }
+          return sum
+        }
+        const balanced=parts.length>0&&inspect(parts,0)===total
+        // 商品行与交易汇总是两种视角，逐行核对，不再计入交易总额。
+        const lines=[]
+        if(!Array.isArray(t.items??[]))throw Error('财务商品列表异常')
+        for(const item of t.items??[]){
+          commissions=[]
+          const sub=item.breakdowns??[]
+          if(!Array.isArray(sub))throw Error('财务商品分项异常')
+          if(sub.length){
+            const line=inspect(sub,0)
+            if(item.totalAmount&&line!==cents(item.totalAmount))fees.nestedMismatch=true
+            const contexts=item.contexts?.filter((c:any)=>c?.contextType==='ProductContext')??[]
+            const product=contexts[0]
+            if(item.totalAmount&&contexts.length===1&&typeof product.sku==='string'&&product.sku.trim()&&
+              typeof product.asin==='string'&&product.asin.trim()&&Number.isSafeInteger(product.quantityShipped)&&
+              product.quantityShipped>0&&commissions.length===1&&commissions[0]<=0){
+              lines.push({sku:product.sku,asin:product.asin,quantity:product.quantityShipped,cents:-commissions[0]})
+            }
+          }
+        }
+        rows.push({orderId:[...ids][0]??null,postedAt:Date.parse(t.postedDate),seller,balanced,fees,commissionLines:lines.length&&lines.length===t.items.length?lines:null,status:t.transactionStatus,type:t.transactionType})
+      }
+      const token=payload.nextToken
+      if(token==null||token==='')return rows
+      if(typeof token!=='string'||tokens.has(token))throw Error('财务分页异常')
+      tokens.add(token)
+      query.nextToken=token
+    }
+    throw Error('财务流水超出核对页数限制')
   }
 
   /** 在售 Listing 清单（需要 credentials.sellerId） */
   async fetchListings(config: PlatformConfig, pageToken?: string): Promise<{ items: any[]; nextToken?: string }> {
     const creds = this.resolveCredentials(config);
-    if (!creds.sellerId) {
+    if (!creds.sellerId||!/^[A-Z0-9]{2,32}$/.test(creds.sellerId)) {
       throw this.handleError(new Error('fetchListings 需要 credentials.sellerId'), '参数校验');
     }
     const query: Record<string, string> = { marketplaceIds: creds.marketplaceId, pageSize: '20' };
     if (pageToken) query.pageToken = pageToken;
     const { data } = await this.authedRequest(config, 'GET', `/listings/2021-08-01/items/${creds.sellerId}`, query);
     const payload = data.payload || data;
-    return { items: payload.items || [], nextToken: payload.pagination?.nextToken };
+    const nextToken=payload.pagination?.nextToken
+    if(!Array.isArray(payload.items)||data.errors?.length||
+      (nextToken!=null&&(typeof nextToken!=='string'||!nextToken.trim())))throw Error('商品清单分页响应异常')
+    return {items:payload.items,nextToken:nextToken??undefined};
   }
 
   // ------------------------------------------
@@ -400,19 +552,19 @@ export class AmazonAdapter extends BasePlatformAdapter {
     const marketplaceId = config.marketplaceId || config.credentials?.marketplaceId || DEFAULT_MARKETPLACE;
     const rows: UnifiedInventorySnapshot[] = [];
 
-    for (const s of raw || []) {
-      const sku = s.sellerSku || s.sellerSKU;
-      if (!sku) {
-        // 没有卖家 SKU 的行无法与本地台账 join，跳过并留痕
-        this.log('warn', `FBA 库存汇总缺少 sellerSku，跳过：ASIN=${s.asin ?? '?'} FNSKU=${s.fnSku ?? '?'}`);
-        continue;
-      }
-      const d = s.inventoryDetails || {};
-      const inboundQty =
-        toInt(d.inboundWorkingQuantity) +
-        toInt(d.inboundShippedQuantity) +
-        toInt(d.inboundReceivingQuantity);
-      const reservedQty = toInt(d.reservedQuantity?.totalReservedQuantity);
+    const seen=new Set<string>()
+    function qty(value:unknown){
+      if(typeof value!=='number'||!Number.isInteger(value)||value<0||value>2147483647)throw Error('FBA 库存数量缺失或无效')
+      return value
+    }
+    for (const s of raw) {
+      const sku = s?.sellerSku || s?.sellerSKU
+      if(typeof sku!=='string'||!sku.trim()||seen.has(sku))throw Error('FBA 库存缺少 SKU 或归属重复')
+      seen.add(sku)
+      const d=s.inventoryDetails
+      const availableQty=qty(d?.fulfillableQuantity)
+      const inboundQty=qty(qty(d.inboundWorkingQuantity)+qty(d.inboundShippedQuantity)+qty(d.inboundReceivingQuantity))
+      const reservedQty=qty(d.reservedQuantity?.totalReservedQuantity)
       const lastUpdated = s.lastUpdatedTime ? new Date(s.lastUpdatedTime) : null;
 
       rows.push({
@@ -422,13 +574,13 @@ export class AmazonAdapter extends BasePlatformAdapter {
         fnsku: s.fnSku || null,
         asin: s.asin || null,
         // 可售 = fulfillable（FBA 可履约量）；预留/在途单列，不混入可售
-        availableQty: toInt(d.fulfillableQuantity),
+        availableQty,
         inboundQty,
         reservedQty,
         fcDetail: {
           condition: s.condition || null,
-          totalQuantity: toInt(d.totalQuantity),
-          unfulfillableQuantity: toInt(d.unfulfillableQuantity),
+          totalQuantity: s.totalQuantity ?? null,
+          unfulfillableQuantity: d.unfulfillableQuantity?.totalUnfulfillableQuantity ?? null,
           reservedBreakdown: d.reservedQuantity || null,
           lastUpdatedTime: s.lastUpdatedTime || null,
         },
@@ -447,17 +599,19 @@ export class AmazonAdapter extends BasePlatformAdapter {
     let token: string | undefined = pageToken;
     let page = 0;
     const MAX_PAGES = 50;
+    const tokens=new Set<string>(pageToken?[pageToken]:[])
+    const skus=new Set<string>()
 
     try {
       do {
         const { items, nextToken } = await this.fetchListings(config, token);
         for (const it of items || []) {
           const sku = it.sku;
-          if (!sku) continue;
-          const summary =
-            (it.summaries || []).find((sm: any) => sm.marketplaceId === marketplaceId) ||
-            (it.summaries || [])[0] ||
-            {};
+          if(typeof sku!=='string'||!sku.trim()||skus.has(sku))throw Error('商品清单缺少 SKU 或 SKU 重复')
+          skus.add(sku)
+          const matches=(it.summaries??[]).filter((sm:any)=>sm?.marketplaceId===marketplaceId)
+          if(matches.length!==1)throw Error('商品清单站点不匹配或不唯一')
+          const summary=matches[0]
           const priceAttr =
             it.attributes?.purchasable_offer?.[0]?.our_price?.[0]?.schedule?.[0]?.value_with_tax;
           const priceValue = summary.price?.amount ?? priceAttr;
@@ -467,7 +621,7 @@ export class AmazonAdapter extends BasePlatformAdapter {
             platformCode: this.platformCode,
             marketplaceId,
             sku,
-            asin: summary.asin || it.asin || null,
+            asin: summary.asin || null,
             title: summary.itemName || it.attributes?.item_name?.[0]?.value || null,
             status: Array.isArray(it.status) ? it.status.join(',') : it.status || summary.status?.[0] || null,
             price: parsedPrice !== null && !isNaN(parsedPrice) ? parsedPrice : null,
@@ -476,13 +630,15 @@ export class AmazonAdapter extends BasePlatformAdapter {
               productType: it.productType || null,
               createdDate: it.createdDate || null,
               lastUpdatedDate: it.lastUpdatedDate || null,
-              summaries: it.summaries || [],
+              summaries: [summary],
             },
             platformUpdatedAt: it.lastUpdatedDate ? new Date(it.lastUpdatedDate) : null,
           });
         }
         token = nextToken;
         page++;
+        if(token&&(page>=MAX_PAGES||tokens.has(token)))throw Error('商品清单翻页未完成')
+        if(token)tokens.add(token)
         if (token) await this.rateLimit(300); // Listings API 限流约 5 次/秒，翻页保守限速
       } while (token && page < MAX_PAGES);
     } catch (error) {
@@ -502,6 +658,7 @@ export class AmazonAdapter extends BasePlatformAdapter {
     return {
       platformCode: this.platformCode,
       platformOrderId: o.AmazonOrderId,
+      marketplaceId: o.MarketplaceId,
       orderNo: this.generateOrderNo(o.AmazonOrderId),
       status: ORDER_STATUS_MAP[o.OrderStatus] || o.OrderStatus || 'UNKNOWN',
       currency: o.OrderTotal?.CurrencyCode || 'USD',

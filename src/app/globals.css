@@ -4,6 +4,13 @@
 
 @custom-variant dark (&:is(.dark *));
 
+/* Shared page gutters. Explicit page padding utilities override this layer. */
+@layer components {
+  .erp-page, .erp-main > .container {
+    @apply px-4 sm:px-6 lg:px-8;
+  }
+}
+
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);

@@ -39,10 +39,10 @@ function getClientInfo(request?: NextRequest | null): { ipAddress?: string; user
  * 写广告域审计日志
  * @param params 审计参数（details 内凭据只记状态不记明文）
  */
-export async function writeAdsAuditLog(params: AdsAuditLogParams): Promise<void> {
+export async function writeAdsAuditLog(params: AdsAuditLogParams, db: Pick<typeof prisma, 'auditLog'> = prisma): Promise<void> {
   const { userId, request, ...rest } = params;
   const { ipAddress, userAgent } = getClientInfo(request);
-  await prisma.auditLog.create({
+  await db.auditLog.create({
     data: {
       ...rest,
       ...(userId ? { userId } : {}),

@@ -12,6 +12,7 @@
  * degraded 下 summary.needsBidAdjust 恒 false（引擎保证），不显示调价徽章。
  */
 
+import { useIsMutating } from '@tanstack/react-query';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent } from '@/components/ui/card';
 import { Separator } from '@/components/ui/separator';
@@ -21,13 +22,16 @@ import { fmtInt, fmtNum } from './shared';
 import { BulkTableButton } from './BulkTableButton';
 
 export interface ExecutionSummaryBarProps {
+  accountId: string;
+  accountVersion?: string;
   recommendationId: string;
   /** degraded：不显示「仍需叠加调价」徽章（引擎已保证恒 false） */
   degraded?: boolean;
 }
 
-export function ExecutionSummaryBar({ recommendationId, degraded = false }: ExecutionSummaryBarProps) {
+export function ExecutionSummaryBar({ accountId, accountVersion, recommendationId, degraded = false }: ExecutionSummaryBarProps) {
   const { data, isLoading } = useAdsReportResult(recommendationId);
+  const saving = useIsMutating({mutationKey:['ads-keyword-edit']})>0;
   const summary = data?.summary;
 
   // 已勾选分类计数（服务端统计，与批量表行数一致）
@@ -89,7 +93,7 @@ export function ExecutionSummaryBar({ recommendationId, degraded = false }: Exec
         </div>
 
         <div className="ml-auto">
-          <BulkTableButton recommendationId={recommendationId} />
+          {!saving && <BulkTableButton accountVersion={accountVersion} accountId={accountId} recommendationId={recommendationId} />}
         </div>
       </CardContent>
     </Card>

@@ -48,3 +48,12 @@ next-env.d.ts
 /data
 
 /src/generated/prisma
+
+/backups/
+/logs/
+/public/uploads/
+/.claw/
+/.clawd-todos.json
+/.codebase-memory/
+
+/cookies.txt

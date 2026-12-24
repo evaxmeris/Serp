@@ -87,6 +87,8 @@ export interface AdAccountSettings {
 }
 
 export interface AdAccountDTO {
+  accountVersion?: string;
+  access?: { live:boolean; upload:boolean; receipts:boolean };
   id: string;
   platformCode: string;
   marketplaceId: string;
@@ -134,6 +136,7 @@ export interface AdMarketplaceInput {
 // ──────────────────────────────────────────────────────────────
 
 export interface AdReportListItem {
+  binding?: 'unknown'|'matched'|'mismatch';
   id: string;
   accountId: string;
   accountName: string | null;
@@ -193,6 +196,8 @@ export interface AdAnalyzeError {
 // ──────────────────────────────────────────────────────────────
 
 export interface AdKeywordRow {
+  needsReselection?: boolean;
+  accountVersion?: string;
   id: string;
   adAccountId: string;
   campaignId: string | null;
@@ -248,6 +253,8 @@ export interface AdKeywordListQuery {
 
 /** PUT /keywords/:id 入参：仅 isSelected ⇒ 纯勾选；含 action/actionBid ⇒ 服务端置 override* */
 export interface UpdateKeywordInput {
+  accountVersion?: string;
+  expectedUpdatedAt?: string;
   isSelected?: boolean;
   action?: AdAction | string;
   actionBid?: number | null;
@@ -407,6 +414,8 @@ export interface AdBulkTableResponse {
 }
 
 export interface AdRecommendationListItem {
+  report?: {startDate:string|null;endDate:string|null;fileName:string};
+  metrics?: Pick<AdResultAccount,'spend'|'sales'|'orders'|'acos'>;
   id: string;
   accountId?: string | null;
   accountName?: string | null;

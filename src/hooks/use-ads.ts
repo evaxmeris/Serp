@@ -11,17 +11,18 @@
  * 契约来源：docs/advertising-domain-m1-be-design.md §17 + FE 设计 §5.1
  */
 
+import { readBulkResponse } from '@/lib/ads/bulk-download';
 import {
   useQuery,
   useMutation,
   useQueryClient,
-  type QueryKey,
+  type QueryClient,
+  type UseMutationOptions,
 } from '@tanstack/react-query';
 import type {
   AdAccountDTO,
   AdAccountInput,
   AdAnalyzeResponse,
-  AdBulkTableResponse,
   AdKeywordListQuery,
   AdKeywordRow,
   AdMarketplaceDTO,
@@ -38,13 +39,13 @@ import type {
 /** 广告域 API 前缀（架构 §4.0：新域走 /api/v1/**） */
 export const ADS_API = '/api/v1/ads';
 
-/** M2：Ads API 接入状态查询（未配置 → mock 模式提示） */
+/** M2：Ads API 接入状态查询（仅核对本地配置存在性） */
 export interface AdsApiStatus {
   configured: boolean;
-  mode: 'mock' | 'real';
+  mode: 'local';
   dryRun: boolean;
   marketplace: string;
-  profileId: string;
+  onlineVerified: false;
   message: string;
 }
 
@@ -54,7 +55,7 @@ export function useAdsApiStatus(accountId: string | null) {
     queryFn: async () => {
       const q = accountId ? `?accountId=${encodeURIComponent(accountId)}` : '';
       const res = await fetcher<AdsApiStatus>(`${ADS_API}/api${q}`);
-      return res ?? { configured: false, mode: 'mock', dryRun: true, marketplace: 'US', profileId: '', message: '' };
+      return res ?? { configured: false, mode: 'local', dryRun: true, marketplace: '', onlineVerified: false, message: '' };
     },
     staleTime: 60_000,
   });
@@ -95,8 +96,8 @@ async function toError(res: Response, fallback: string): Promise<AdsApiError> {
 }
 
 /** GET：解包 data.data，后端裸返回时兜底 data（运行时容错，后端未全就绪） */
-async function fetcher<T>(url: string): Promise<T> {
-  const res = await fetch(url);
+async function fetcher<T>(url: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(url, options);
   if (!res.ok) throw await toError(res, '请求失败');
   const json = await res.json().catch(() => null);
   const payload = json && typeof json === 'object' && 'data' in json ? (json as { data: unknown }).data : json;
@@ -168,7 +169,11 @@ export function useAdsAccounts(query: AdsAccountsQuery = {}) {
 
   return useQuery<AdsListResponse<AdAccountDTO>>({
     queryKey: ['ads-accounts', search],
-    queryFn: async () => normalizeList<AdAccountDTO>(await fetcher(`${ADS_API}/accounts?${search}`), page, limit),
+    queryFn: async ({signal}) => normalizeList<AdAccountDTO>(await fetcher(`${ADS_API}/accounts?${search}`,{signal,cache:'no-store'}), page, limit),
+    ...(query.active===true ? {
+      retry:false, gcTime:0, refetchOnWindowFocus:'always' as const,
+      refetchInterval:60000, refetchIntervalInBackground:false,
+    } : {}),
   });
 }
 
@@ -182,6 +187,9 @@ export function useAdsMarketplaces() {
 }
 
 export interface AdsReportsQuery {
+  reportId?:string;
+  startDate?:string;
+  endDate?:string;
   accountId?: string;
   reportType?: string;
   source?: string;
@@ -190,13 +198,26 @@ export interface AdsReportsQuery {
 }
 
 /** 报告历史（上传后状态确认 + 历史列表） */
-export function useAdsReports(query: AdsReportsQuery = {}, options?: { enabled?: boolean }) {
+export function useAdsReports(query: AdsReportsQuery = {}, options?: { enabled?: boolean; accountVersion?:string; watchLatest?:boolean }) {
   const { page = 1, limit = 20, ...filters } = query;
-  const search = qs({ page, limit, ...filters });
+  const cache = useQueryClient();
+  const accountVersion = filters.accountId ? options?.accountVersion : undefined;
+  const search = qs({ page, limit, ...filters, accountVersion });
 
   return useQuery<AdsListResponse<AdReportListItem>>({
-    queryKey: ['ads-reports', search],
-    queryFn: async () => normalizeList<AdReportListItem>(await fetcher(`${ADS_API}/reports?${search}`), page, limit),
+    queryKey: ['ads-reports', search, accountVersion],
+    queryFn: async ({signal}) => {
+      try {
+        return normalizeList<AdReportListItem>(await fetcher(`${ADS_API}/reports?${search}`,{signal,cache:'no-store'}), page, limit);
+      } catch (error) {
+        if (!signal.aborted && error instanceof AdsApiError && error.status === 409)
+          void cache.invalidateQueries({ queryKey: ['ads-accounts'] }, { cancelRefetch: false });
+        throw error;
+      }
+    },
+    retry: (count, error) => count < 2 && !(error instanceof AdsApiError && [401,403,409].includes(error.status)),
+    ...(options?.watchLatest?{refetchInterval:60000,refetchOnWindowFocus:'always' as const,gcTime:0,retry:false}:{}),
+    ...(filters.reportId?{retry:false,gcTime:0}:{}),
     enabled: options?.enabled ?? true,
   });
 }
@@ -205,17 +226,18 @@ export function useAdsReports(query: AdsReportsQuery = {}, options?: { enabled?:
  * 决策结果快照（5 区数据源，BE §17-4 顶层键透传）
  * 端点：GET /reports/:id/result（按报告 id）；无数据时按 3s 条件轮询（FE 设计 §5.3）
  */
-export function useAdsReportResult(reportId: string | null, options?: { poll?: boolean }) {
+export function useAdsReportResult(recommendationId: string | null, options?: { poll?: boolean }) {
   const poll = options?.poll ?? true;
 
   return useQuery<AdsResultResponse>({
-    queryKey: ['ads-result', reportId],
-    queryFn: () => fetcher<AdsResultResponse>(`${ADS_API}/reports/${reportId}/result`),
-    enabled: !!reportId,
+    queryKey: ['ads-result', recommendationId],
+    gcTime: 0,
+    queryFn: ({signal}) => fetcher<AdsResultResponse>(`${ADS_API}/reports/${encodeURIComponent(recommendationId!)}/result?by=recommendation`,{signal,cache:"no-store"}),
+    enabled: !!recommendationId,
     staleTime: 30_000,
     retry: 1,
     // 分析异步落库窗口：尚无数据时每 3s 轮询一次
-    refetchInterval: (query) => (poll && !query.state.data ? 3000 : false),
+    refetchInterval: (query) => (poll && !query.state.error && !query.state.data ? 3000 : false),
   });
 }
 
@@ -223,15 +245,19 @@ export function useAdsReportResult(reportId: string | null, options?: { poll?: b
 export function useRawReportRow(reportId: string | null, rowIndex: number | null) {
   return useQuery<AdRawReportRow>({
     queryKey: ['ads-raw-row', reportId, rowIndex],
-    queryFn: async () => {
-      const raw = await fetcher<unknown>(`${ADS_API}/reports/${reportId}/result?rawRow=${rowIndex}`);
-      // 兜底：后端可能返回 { rawRow: {...} } 或直接返回行对象
-      const obj = (raw ?? {}) as Record<string, unknown>;
-      const inner = obj.rawRow ?? obj.row ?? raw;
-      return (inner ?? {}) as AdRawReportRow;
+    queryFn: async ({signal}) => {
+      const obj = await fetcher<{reportId:string;rowIndex:number;row:AdRawReportRow}>(
+        `${ADS_API}/reports/${encodeURIComponent(reportId!)}/result?rawRow=${rowIndex}`,
+        {signal,cache:'no-store'});
+      if (obj?.reportId !== reportId || obj?.rowIndex !== rowIndex ||
+          !obj?.row || typeof obj.row !== 'object' || Array.isArray(obj.row))
+        throw new Error('原始行与请求不一致，请重新打开报告');
+      return obj.row;
     },
-    enabled: !!reportId && rowIndex !== null && rowIndex !== undefined,
-    staleTime: 300_000,
+    enabled: !!reportId && rowIndex !== null && Number.isSafeInteger(rowIndex) && rowIndex >= 0,
+    staleTime: 0,
+    gcTime: 0,
+    refetchOnMount: 'always',
     retry: 0,
   });
 }
@@ -243,7 +269,8 @@ export function useAdsKeywords(query: AdKeywordListQuery, options?: { enabled?: 
 
   return useQuery<AdsListResponse<AdKeywordRow>>({
     queryKey: ['ads-keywords', search],
-    queryFn: async () => normalizeList<AdKeywordRow>(await fetcher(`${ADS_API}/keywords?${search}`), page, limit),
+    gcTime: 0,
+    queryFn: async ({signal}) => normalizeList<AdKeywordRow>(await fetcher(`${ADS_API}/keywords?${search}`,{signal,cache:"no-store"}), page, limit),
     enabled: (options?.enabled ?? true) && !!recommendationId,
   });
 }
@@ -257,8 +284,9 @@ export function useAdsSelectedCount(recommendationId: string | null, source: str
 
   return useQuery<number>({
     queryKey: ['ads-keywords', search],
-    queryFn: async () => {
-      const list = normalizeList<AdKeywordRow>(await fetcher(`${ADS_API}/keywords?${search}`), 1, 1);
+    gcTime: 0,
+    queryFn: async ({signal}) => {
+      const list = normalizeList<AdKeywordRow>(await fetcher(`${ADS_API}/keywords?${search}`,{signal,cache:"no-store"}), 1, 1);
       return list.pagination.total ?? 0;
     },
     enabled: !!recommendationId,
@@ -266,14 +294,15 @@ export function useAdsSelectedCount(recommendationId: string | null, source: str
 }
 
 /** 决策历史（P1） */
-export function useAdsRecommendations(query: { accountId?: string; page?: number; limit?: number } = {}) {
+export function useAdsRecommendations(query: { accountVersion?: string; accountId?: string; page?: number; limit?: number } = {}) {
   const { page = 1, limit = 20, ...filters } = query;
   const search = qs({ page, limit, ...filters });
 
   return useQuery<AdsListResponse<AdRecommendationListItem>>({
     queryKey: ['ads-recommendations', search],
-    queryFn: async () =>
-      normalizeList<AdRecommendationListItem>(await fetcher(`${ADS_API}/recommendations?${search}`), page, limit),
+    retry: (count,error) => count < 2 && !(error instanceof AdsApiError && [401,403,409].includes(error.status)),
+    queryFn: async ({signal}) =>
+      normalizeList<AdRecommendationListItem>(await fetcher(`${ADS_API}/recommendations?${search}`,{signal,cache:"no-store"}), page, limit),
   });
 }
 
@@ -310,6 +339,7 @@ export function useAnalyzeReport() {
       queryClient.invalidateQueries({ queryKey: ['ads-reports'] });
       queryClient.invalidateQueries({ queryKey: ['ads-keywords'] });
       queryClient.invalidateQueries({ queryKey: ['ads-result'] });
+      queryClient.invalidateQueries({ queryKey: ['ads-recommendations'] });
     },
   });
 }
@@ -337,14 +367,15 @@ function applyLocalPatch(row: AdKeywordRow, patch: UpdateKeywordInput): AdKeywor
 
 /** 勾选 / 覆写（乐观更新，REQ-004-1/2/3：勾选即持久化，刷新不丢） */
 export function useUpdateKeyword() {
-  const queryClient = useQueryClient();
+  return useMutation(keywordEditOptions(useQueryClient()));
+}
 
-  return useMutation<
-    unknown,
-    AdsApiError,
-    { id: string; data: UpdateKeywordInput },
-    { snapshots: Array<[QueryKey, unknown]> }
-  >({
+export function keywordEditOptions(queryClient:QueryClient): UseMutationOptions<
+  unknown, AdsApiError, { id:string; data:UpdateKeywordInput }
+> {
+  return {
+    scope: { id:'ads-keyword-edit' },
+    mutationKey: ['ads-keyword-edit'],
     mutationFn: ({ id, data }) =>
       mutateJson(`${ADS_API}/keywords/${id}`, 'PUT', data, '保存失败'),
     onMutate: async ({ id, data }) => {
@@ -360,24 +391,28 @@ export function useUpdateKeyword() {
         });
       });
 
-      return { snapshots };
     },
-    onError: (_err, _vars, ctx) => {
-      // 回滚全部受影响缓存
-      ctx?.snapshots.forEach(([key, value]) => queryClient.setQueryData(key, value));
+    onSettled: async () => {
+      // Never restore an entire stale page over a newer pending edit.
+      if (queryClient.isMutating({mutationKey:['ads-keyword-edit']}) === 1) {
+        await queryClient.invalidateQueries({queryKey:['ads-keywords']});
+      }
     },
-    onSettled: () => {
-      // 保底一致性（前缀匹配，覆盖分页与计数查询）
-      queryClient.invalidateQueries({ queryKey: ['ads-keywords'] });
-    },
-  });
+  };
 }
 
 /** 生成批量表（E5/E6 由组件按 error.code 分支处理） */
 export function useGenerateBulkTable() {
-  return useMutation<AdBulkTableResponse, AdsApiError, { recommendationId: string; confirmEmpty?: boolean }>({
-    mutationFn: ({ recommendationId, confirmEmpty = false }) =>
-      mutateJson<AdBulkTableResponse>(`${ADS_API}/bulk-table`, 'POST', { recommendationId, confirmEmpty }, '生成批量表失败'),
+  return useMutation({
+    mutationFn: async (input: { accountId:string; recommendationId:string; accountVersion?:string; confirmEmpty?:boolean }) => {
+      const response = await fetch(`${ADS_API}/bulk-table`, {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(input)
+      });
+      if (!response.ok) throw await toError(response, '生成批量表失败');
+      return readBulkResponse(response);
+    },
+    retry:false,
+    gcTime:0,
   });
 }
 

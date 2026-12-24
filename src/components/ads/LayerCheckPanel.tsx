@@ -80,14 +80,14 @@ export function LayerCheckPanel({ recommendationId, degraded = false }: LayerChe
 
   function toggle(row: AdKeywordRow) {
     updateKeyword.mutate(
-      { id: row.id, data: { isSelected: !row.isSelected } },
+      { id: row.id, data: { isSelected: !row.isSelected, expectedUpdatedAt: row.updatedAt, accountVersion: row.accountVersion } },
       { onError: (e) => toast.error(e.message || '勾选保存失败') }
     );
   }
 
   function openDrill(row: AdKeywordRow) {
     // LAYER_CHECK 行 → Targeting 报告原始行
-    const reportId = result?.reports?.targeting?.id ?? row.reportId;
+    const reportId = row.reportId ?? result?.reports?.targeting?.id ?? null;
     setDrill({ row, reportId });
   }
 
@@ -187,6 +187,7 @@ export function LayerCheckPanel({ recommendationId, degraded = false }: LayerChe
                             onCheckedChange={() => toggle(row)}
                             aria-label="勾选改价"
                           />
+                        {row.needsReselection && row.isSelected && <span className="ml-1 text-xs font-medium text-amber-700">需重选</span>}
                         </TableCell>
                         <TableCell className="max-w-[160px] truncate" title={row.familyL1 ?? ''}>
                           {row.familyL1 ?? '—'}

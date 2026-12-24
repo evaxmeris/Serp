@@ -1,3 +1,5 @@
+import {archiveBinding} from '@/lib/ads/report-archive';
+import { currentAdsViewer } from '@/lib/ads/bid-market';
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { getUserFromRequest } from '@/lib/auth-unified';
@@ -13,9 +15,13 @@ import { z } from 'zod';
 const AdsReportsQuerySchema = z.object({
   page: z.coerce.number().int().positive().default(1).catch(1),
   limit: z.coerce.number().int().positive().max(100).default(20).catch(20),
+  accountVersion: z.string().datetime().optional(),
   accountId: z.string().min(1).optional(),
+  reportId: z.string().min(1).max(128).optional(),
   reportType: z.enum(['SEARCH_TERM', 'TARGETING']).optional(),
   source: z.enum(['MANUAL_UPLOAD', 'API']).optional(),
+  startDate:z.string().date().optional(),
+  endDate:z.string().date().optional(),
 });
 
 // GET /api/v1/ads/reports — 报告历史列表（ads:view，含 latestRecommendation）
@@ -27,11 +33,21 @@ export const GET = withValidation(
       const session = await getUserFromRequest(request);
       if (!session) return errorResponse('未认证，请先登录', 'UNAUTHORIZED', 401);
       const ok = await hasPermission(session.id, 'ads:view');
-      if (!ok) return forbiddenResponse();
+      if (!ok || !await currentAdsViewer(prisma, session.id)) return forbiddenResponse();
 
-      const where: any = {
+      if (!!query.startDate!==!!query.endDate || (query.startDate && query.endDate && query.startDate>query.endDate))
+        return errorResponse('请选择完整的报表期间','VALIDATION_ERROR',400);
+      if (['accountId','accountVersion'].some(key => request.nextUrl.searchParams.getAll(key).length > 1))
+        return errorResponse('账户参数重复','VALIDATION_ERROR',400);
+      if((query.reportId || query.accountVersion) && !query.accountId)return errorResponse('请选择报告所属账户','VALIDATION_ERROR',400);
+      const where = {
+        ...(query.reportId&&{id:query.reportId}),
+        ...(query.startDate&&query.endDate&&{startDate:new Date(query.startDate),endDate:new Date(query.endDate)}),
+        adAccount: {
+          ...(query.accountVersion && { updatedAt: new Date(query.accountVersion) }),
+          platformCode: 'amazon', isActive: true, deletedAt: null, marketplace: { isActive: true } },
         ...(query.accountId && { adAccountId: query.accountId }),
-        ...(query.reportType && { reportType: query.reportType }),
+        reportType: query.reportType ?? { in: ['SEARCH_TERM', 'TARGETING'] },
         ...(query.source && { source: query.source }),
       };
 
@@ -43,7 +59,7 @@ export const GET = withValidation(
             id: true,
             adAccountId: true,
             reportType: true,
-            source: true,
+            source: true, consistencyCheck:true,
             startDate: true,
             endDate: true,
             originalName: true,
@@ -51,14 +67,14 @@ export const GET = withValidation(
             analyzeStatus: true,
             analyzedAt: true,
             createdAt: true,
-            adAccount: { select: { id: true, name: true } },
+            adAccount: { select: { id: true, name: true, externalId:true } },
             recommendations: {
-              orderBy: { createdAt: 'desc' },
+              orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
               take: 1,
-              select: { id: true, version: true, createdAt: true },
+              select: { adAccountId: true, id: true, version: true, createdAt: true },
             },
           },
-          orderBy: { createdAt: 'desc' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           skip: (query.page - 1) * query.limit,
           take: query.limit,
         }),
@@ -73,16 +89,23 @@ export const GET = withValidation(
         accountName: r.adAccount?.name ?? null,
         reportType: r.reportType,
         source: r.source,
+        binding:r.source==='API'?archiveBinding(r.id,r.adAccountId,r.adAccount.externalId,r.consistencyCheck):undefined,
         startDate: r.startDate,
         endDate: r.endDate,
         originalName: r.originalName,
         rowCount: r.rowCount,
         analyzeStatus: r.analyzeStatus,
         analyzedAt: r.analyzedAt,
-        latestRecommendation: r.recommendations[0] ?? null,
+        latestRecommendation: r.recommendations[0]?.adAccountId === r.adAccountId
+          ? { id: r.recommendations[0].id, version: r.recommendations[0].version,
+              createdAt: r.recommendations[0].createdAt } : null,
         createdAt: r.createdAt,
       }));
 
+      if (!await currentAdsViewer(prisma, session.id)) return forbiddenResponse();
+      if (query.accountVersion && !await prisma.adAccount.findFirst({
+        where: { ...where.adAccount, id: query.accountId }, select: { id: true },
+      })) return errorResponse('广告账户版本已变化，请重新选择报告','ACCOUNT_CHANGED',409);
       return listResponse(items, {
         page: query.page,
         limit: query.limit,

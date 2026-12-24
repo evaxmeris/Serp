@@ -1,6 +1,8 @@
 'use client';
 
 import { useState } from 'react';
+import { confirmBrowserLogout } from '@/lib/logout-client';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -70,6 +72,7 @@ function getInitials(name?: string, email?: string): string {
 
 export function UserAvatar({ user, size = 'md', showStatus = true, showName = false }: UserAvatarProps) {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
 
   // 防御：user 缓存可能缺 name/email（如接口回退回写不完整）——避免读 undefined 崩溃导致整页白屏
@@ -79,20 +82,11 @@ export function UserAvatar({ user, size = 'md', showStatus = true, showName = fa
   const status = user.status || 'online';
 
   const handleLogout = async () => {
-    try {
-      // 调用后端登出 API 清除 cookie
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-      });
-    } catch (error) {
-      console.error('Logout API error:', error);
-    } finally {
-      // 清除 localStorage 中的用户信息
-      localStorage.removeItem('user');
-      // 使用 Next.js router 跳转到登录页面
-      router.push('/login');
-      router.refresh();
-    }
+    window.dispatchEvent(new Event('erp:logout'));
+    queryClient.clear();
+    const confirmed = await confirmBrowserLogout();
+    try { localStorage.removeItem('user'); }
+    finally { window.location.replace(confirmed ? '/login' : '/login?reauth=1&logout=unconfirmed'); }
   };
 
   const handleProfileClick = () => {

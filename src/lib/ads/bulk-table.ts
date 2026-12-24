@@ -99,7 +99,22 @@ interface SelfCheckResult {
 function selfCheck(rows: BulkRowInput[]): SelfCheckResult {
   const errors: string[] = [];
   rows.forEach(({ row, action }, i) => {
-    if (action === 'NEGATE') return; // Create 行无 ID 要求
+    if (!['NEGATE','PAUSE','CREATE','RAISE_BID','LOWER_BID'].includes(action))
+      errors.push(`行${i+1}: 未支持的动作`);
+    if (action === 'NEGATE') {
+      if (!row.amazonCampaignId || !row.keywordText?.trim()) errors.push(`行${i+1}: 缺少否定目标`);
+      return;
+    }
+    if (action === 'CREATE' || action === 'RAISE_BID' || action === 'LOWER_BID') {
+      const price = row.overrideBid ?? row.actionBid;
+      if (price == null || !Number.isFinite(price) || price <= 0 ||
+          Math.abs(price*100-Math.round(price*100))>1e-7)
+        errors.push(`行${i+1}: 最终出价缺失或无效`);
+      else if (action !== 'CREATE' && (row.state !== 'ENABLED' || row.bid == null ||
+          !Number.isFinite(row.bid) || row.bid <= 0 ||
+          (action === 'RAISE_BID' ? price <= row.bid : price >= row.bid)))
+        errors.push(`行${i+1}: 状态、原价或调价方向异常`);
+    }
     if (action === 'CREATE') {
       // 新建精准：只需 Ad Group ID + Keyword Text（不要求 keywordId/campaignId）
       if (!row.adGroupId) errors.push(`行${i + 1}: CREATE 缺 Ad Group ID（${row.keywordText}）`);
@@ -159,7 +174,7 @@ export async function generateBulkTable(rows: BulkRowInput[]): Promise<{ buffer:
     if (action === 'CREATE') {
       // 新建精准：Entity=Keyword, Operation=Create（Ad Group ID + Keyword Text + Match Type + Bid）
       // bid 直接用引擎建议值（落库时已含层级约束 ×0.85，不再二次打折）
-      const bid = row.actionBid ?? row.bid;
+      const bid = row.overrideBid ?? row.actionBid;
       values[col('Product')] = 'Sponsored Products';
       values[col('Entity')] = 'Keyword';
       values[col('Operation')] = 'Create';
@@ -193,7 +208,7 @@ export async function generateBulkTable(rows: BulkRowInput[]): Promise<{ buffer:
       values[col('State')] = 'paused';
       stats.close++;
     } else {
-      const bid = constrainedBid(action, row.actionBid ?? row.bid);
+      const bid = row.overrideBid ?? row.actionBid;
       values[col('State')] = 'enabled';
       values[col('Bid')] = bid ?? '';
       stats.bidChange++;

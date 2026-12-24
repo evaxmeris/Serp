@@ -1,15 +1,10 @@
-'use client';
+import Link from 'next/link'
 
-/** 补货计划（占位）— M4：销量预测 → 补货建议 → 转采购单 */
-
-export default function AdsReplenishmentPage() {
-  return (
-    <div className="fade-in">
-      <h1 className="text-2xl font-semibold">补货计划</h1>
-      <p className="mt-1 text-sm text-muted-foreground">销量预测 → 补货建议 → 转采购单（M4 规划）</p>
-      <div className="mt-10 rounded-lg border border-dashed py-20 text-center text-muted-foreground">
-        该模块规划中：广告推量 → 销量预测 → 库存预警 → 补货建议 → 采购（M4）
-      </div>
-    </div>
-  );
+// 沿用库存页的测算口径，尚未接入已确认的在途批次。
+export default function AdsReplenishmentPage(){
+  return <section className="space-y-4">
+    <h1 className="text-2xl font-semibold">补货计划</h1>
+    <p>先核对可售库存、日均销量和到货周期，再核减已确认到货量。当前仅支持缺口测算。</p>
+    <Link className="inline-block rounded-md bg-primary px-4 py-2 text-primary-foreground" href="/ads/inventory">测算库存覆盖与缺口</Link>
+  </section>
 }

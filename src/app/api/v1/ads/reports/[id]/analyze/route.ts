@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { Prisma } from '@prisma/client';
+import { currentAdsEditor } from '@/lib/ads/bid-market';
 import { getUserFromRequest } from '@/lib/auth-unified';
 import { hasPermission } from '@/lib/permissions';
 import {
@@ -12,7 +13,7 @@ import {
 } from '@/lib/api-response';
 import { withValidation } from '@/lib/api-validation';
 import { z } from 'zod';
-import { runAdsEngine, type EngineOptions, type EngineResult } from '@/lib/ads/engine-client';
+import { computeConsistency, type ParsedReport, runAdsEngine, type EngineOptions, type EngineResult } from '@/lib/ads/engine-client';
 import { writeAdsAuditLog } from '@/lib/ads/audit';
 
 // ──────────────────────────────────────────────────────────────
@@ -101,11 +102,14 @@ export const POST = withValidation(
       const session = await getUserFromRequest(request);
       if (!session) return errorResponse('未认证，请先登录', 'UNAUTHORIZED', 401);
       const ok = await hasPermission(session.id, 'ads:edit');
-      if (!ok) return forbiddenResponse();
+      if (!ok || !await currentAdsEditor(prisma, session.id)) return forbiddenResponse();
 
       // 1. 报告存在性（B12：账户软删过滤）
       const report = await prisma.adReport.findUnique({
-        where: { id: params.id },
+        // 在线快照未具备手动引擎需要的全部字段，禁止参与批内和跨批配对。
+        where: { id: params.id, source: 'MANUAL_UPLOAD', adAccount: {
+          deletedAt: null, isActive: true, platformCode: 'amazon', marketplace: {isActive:true},
+        } },
         include: { adAccount: true },
       });
       if (!report || report.adAccount.deletedAt) return notFoundResponse('报告');
@@ -117,6 +121,7 @@ export const POST = withValidation(
 
       const inBatch = await prisma.adReport.findFirst({
         where: {
+          source: 'MANUAL_UPLOAD',
           uploadBatchId: report.uploadBatchId,
           adAccountId: report.adAccountId,
           reportType: complementaryType,
@@ -129,14 +134,15 @@ export const POST = withValidation(
       } else {
         // 跨批回退：同账户 + 互补类型 + 日期窗口重叠 ≥ 50% + 唯一命中
         const candidates = await prisma.adReport.findMany({
-          where: { adAccountId: report.adAccountId, reportType: complementaryType, id: { not: report.id } },
+          where: { source: 'MANUAL_UPLOAD', adAccountId: report.adAccountId, reportType: complementaryType, id: { not: report.id } },
         });
         const overlaps = candidates.filter((c) => {
           const s = Math.max(report.startDate.getTime(), c.startDate.getTime());
           const e = Math.min(report.endDate.getTime(), c.endDate.getTime());
-          if (e <= s) return false;
-          const overlapDays = (e - s) / 86400000;
-          const minWindow = Math.min(
+          // Report dates include both endpoints, including a one-day report.
+          if (e < s) return false;
+          const overlapDays = 1 + (e - s) / 86400000;
+          const minWindow = 1 + Math.min(
             (report.endDate.getTime() - report.startDate.getTime()) / 86400000,
             (c.endDate.getTime() - c.startDate.getTime()) / 86400000
           );
@@ -162,10 +168,28 @@ export const POST = withValidation(
       const degraded = !targetingReport;
 
       // 4. E4：本报告或配对报告 consistencyCheck.warning → 422 阻断（REQ-001-6，无 force 参数）
-      const consistencyCheck = (report.consistencyCheck ?? pairedReport?.consistencyCheck ?? null) as
-        | { spendDiffPct?: number | null; ordersDiffPct?: number | null; dateMismatch?: boolean; warning?: boolean }
-        | null;
-      if (consistencyCheck?.warning) {
+      let pairCheck;
+      const checked = (row: typeof report): ParsedReport | null => {
+        const summary = row.summary as Record<string, unknown> | null;
+        if (!summary || !Number.isFinite(summary.spend) || !Number.isFinite(summary.orders) ||
+            !row.rowCount || !Array.isArray(row.rawRows) || row.rawRows.length !== row.rowCount ||
+            row.rawRows.some(r => !r || typeof r !== 'object' || Array.isArray(r))) return null;
+        return {columns:[],summary,rowCount:row.rowCount,rawRows:row.rawRows as Record<string, unknown>[]};
+      };
+      const search = checked(searchReport);
+      if (!search && !targetingReport) {
+        return errorResponse('搜索词报告数据不完整，请重新上传', 'INCOMPLETE_REPORT', 422);
+      }
+      if (targetingReport) {
+        const target = checked(targetingReport);
+        if (!search || !target) return errorResponse('配对报告数据不完整，请重新上传', 'INCOMPLETE_PAIR', 422);
+        pairCheck = computeConsistency(search, target);
+      }
+      const consistencyCheck = [pairCheck, report.consistencyCheck, pairedReport?.consistencyCheck]
+        .map(value => value as { warning?: boolean; spendDiffPct?: number; ordersDiffPct?: number } | null)
+        .find(check => check?.warning === true ||
+          (typeof check?.spendDiffPct === 'number' && check.spendDiffPct > 15));
+      if (consistencyCheck) {
         return errorResponse(
           '双报告口径偏差超过 15%，请核对后重新上传配对报告',
           'CONSISTENCY_MISMATCH',
@@ -178,10 +202,14 @@ export const POST = withValidation(
 
       // 5. 并发守卫：原子置 ANALYZING（UPLOADED/ANALYZE_FAILED/ANALYZED → ANALYZING，E8 重跑允许）
       const guard = await prisma.adReport.updateMany({
-        where: { id: report.id, analyzeStatus: { not: 'ANALYZING' } },
+        where: {
+          id: report.id, adAccountId: report.adAccountId, analyzeStatus: { not: 'ANALYZING' },
+          adAccount: { updatedAt: report.adAccount.updatedAt, deletedAt: null, isActive: true,
+            platformCode: 'amazon', marketplace: { isActive: true } },
+        },
         data: { analyzeStatus: 'ANALYZING' },
       });
-      if (guard.count === 0) return conflictResponse('报告正在分析中，请稍候', 'ANALYSIS_IN_PROGRESS');
+      if (guard.count === 0) return conflictResponse('报告正在分析或账户已变化，请刷新后重试', 'ANALYSIS_IN_PROGRESS');
 
       // 6. 引擎参数（AC-4：null 值不传参 → 引擎动态计算，禁硬编码）
       const settings = (report.adAccount.settings ?? {}) as Record<string, unknown>;
@@ -253,7 +281,7 @@ export const POST = withValidation(
           ...base,
           keywordText: c.keywordText || '(未知投放词)',
           matchType: c.matchType || null,
-          state: c.state === 'PAUSED' || c.state === 'ENABLED' ? c.state : 'ENABLED',
+          state: c.state === 'PAUSED' || c.state === 'ENABLED' ? c.state : 'UNKNOWN',
           bid: c.bid ?? null,
           action: mapEngineAction(c.action),
           actionBid: c.actionBid ?? null,
